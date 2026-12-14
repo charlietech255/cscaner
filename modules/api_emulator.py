@@ -131,22 +131,24 @@ class ApiEmulatorState:
     def update_user(self, user_id, data):
         if not isinstance(data, dict):
             raise ValueError("request body must be a JSON object")
-        user = self.get_user(user_id)
-        if user is None:
-            return None
-        for key in ("name", "email", "role"):
-            if key in data:
-                user[key] = data[key]
-        self._save()
-        return user
+        with self._lock:
+            user = self.get_user(user_id)
+            if user is None:
+                return None
+            for key in ("name", "email", "role"):
+                if key in data:
+                    user[key] = data[key]
+            self._save()
+            return user
 
     def delete_user(self, user_id):
-        user = self.get_user(user_id)
-        if user is None:
-            return False
-        self.users = [u for u in self.users if u["id"] != user_id]
-        self._save()
-        return True
+        with self._lock:
+            user = self.get_user(user_id)
+            if user is None:
+                return False
+            self.users = [u for u in self.users if u["id"] != user_id]
+            self._save()
+            return True
 
 
 class ApiEmulatorHandler(BaseHTTPRequestHandler):
@@ -229,8 +231,12 @@ class ApiEmulatorHandler(BaseHTTPRequestHandler):
             if not self.state.require_token(token):
                 self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid or missing token"})
                 return
-            page = int(query.get("page", ["1"])[0])
-            limit = int(query.get("limit", ["10"])[0])
+            try:
+                page = int(query.get("page", ["1"])[0])
+                limit = int(query.get("limit", ["10"])[0])
+            except ValueError:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "page and limit must be integers"})
+                return
             page = max(1, page)
             limit = max(1, min(limit, 100))
             users = self.state.list_users(page=page, limit=limit)
@@ -256,7 +262,11 @@ class ApiEmulatorHandler(BaseHTTPRequestHandler):
             if not self.state.require_token(token):
                 self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid or missing token"})
                 return
-            user_id = int(path.rsplit("/", 1)[-1])
+            try:
+                user_id = int(path.rsplit("/", 1)[-1])
+            except ValueError:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid user id"})
+                return
             user = self.state.get_user(user_id)
             if user is None:
                 self.send_json(HTTPStatus.NOT_FOUND, {"error": "user not found"})
@@ -269,7 +279,11 @@ class ApiEmulatorHandler(BaseHTTPRequestHandler):
             if not self.state.require_token(token):
                 self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid or missing token"})
                 return
-            user_id = int(path.rsplit("/", 1)[-1])
+            try:
+                user_id = int(path.rsplit("/", 1)[-1])
+            except ValueError:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid user id"})
+                return
             try:
                 data = self.read_json()
                 user = self.state.update_user(user_id, data)
@@ -287,7 +301,11 @@ class ApiEmulatorHandler(BaseHTTPRequestHandler):
             if not self.state.require_token(token):
                 self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid or missing token"})
                 return
-            user_id = int(path.rsplit("/", 1)[-1])
+            try:
+                user_id = int(path.rsplit("/", 1)[-1])
+            except ValueError:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid user id"})
+                return
             deleted = self.state.delete_user(user_id)
             if not deleted:
                 self.send_json(HTTPStatus.NOT_FOUND, {"error": "user not found"})
@@ -309,8 +327,24 @@ class ApiEmulatorHandler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self.handle_route()
 
+    def do_OPTIONS(self):
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Allow", "GET, POST, PUT, DELETE, OPTIONS, HEAD")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self):
+        path = urlparse(self.path).path
+        status = HTTPStatus.OK if path == "/health" else HTTPStatus.NOT_FOUND
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
 
 class ApiEmulatorServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
     def __init__(self, server_address, state_file=STATE_FILE):
         self.state = ApiEmulatorState(state_file)
         super().__init__(server_address, ApiEmulatorHandler)
@@ -416,9 +450,12 @@ def scan_api_contract(
         else:
             findings.append({"route": f"{user_route}/{created_id}", "status": read_status, "result": read_payload})
 
+    status_items = [item for item in findings if "status" in item]
+    contract_ok = bool(status_items) and all(item["status"] in (200, 201, 204) for item in status_items)
+
     return {
         "base_url": base_url,
-        "contract_ok": all(item["status"] in (200, 201, 204) for item in findings if "status" in item and item["status"] != 0),
+        "contract_ok": contract_ok,
         "findings": findings,
         "routes": routes,
         "token_issued": bool(effective_token),
@@ -428,16 +465,36 @@ def scan_api_contract(
 
 if __name__ == "__main__":
     import argparse
+    import sys
 
     parser = argparse.ArgumentParser(description="Real local API emulator for authorized testing")
     parser.add_argument("--host", default=DEFAULT_HOST, help="Bind host")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind port")
     parser.add_argument("--scan", action="store_true", help="Scan the emulator contract instead of starting the server")
+    parser.add_argument("--username", default=None, help="Login username")
+    parser.add_argument("--password", default=None, help="Login password")
+    parser.add_argument("--token", default=None, help="Bearer token")
     parser.add_argument("--state-file", default=str(STATE_FILE), help="Path to persisted emulator state")
     args = parser.parse_args()
 
     if args.scan:
-        result = scan_api_contract(f"http://{args.host}:{args.port}")
+        username = args.username
+        password = args.password
+        if not args.token and not username and not password:
+            username = "alice"
+            password = "secret"
+        result = scan_api_contract(
+            f"http://{args.host}:{args.port}",
+            username=username,
+            password=password,
+            token=args.token,
+        )
+        if result["findings"] and result["findings"][0].get("status") == 0:
+            print(
+                f"[api-emulator] Could not connect to http://{args.host}:{args.port}. "
+                f"Start the emulator first with: python3 api_emulator.py",
+                file=sys.stderr,
+            )
         print(json.dumps(result, indent=2))
         raise SystemExit(0 if result.get("contract_ok") else 1)
 

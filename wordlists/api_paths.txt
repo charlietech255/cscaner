@@ -188,3 +188,7 @@
 /api/rss
 /feed
 /rss
+/api.php
+/apiv1.php
+/api/v1.php
+/rest.php

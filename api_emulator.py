@@ -19,15 +19,29 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.scan:
+        import json
+        import sys
+
         target_url = args.base_url or f"http://{args.host}:{args.port}"
+        username = args.username
+        password = args.password
+        if not args.base_url and not args.token and not username and not password:
+            username = "alice"
+            password = "secret"
+
         result = scan_api_contract(
             target_url,
-            username=args.username,
-            password=args.password,
+            username=username,
+            password=password,
             token=args.token,
             login_route=args.login_route,
         )
-        import json
+        if not args.base_url and result["findings"] and result["findings"][0].get("status") == 0:
+            print(
+                f"[api-emulator] Could not connect to {target_url}. "
+                f"Start the emulator first with: python3 api_emulator.py",
+                file=sys.stderr,
+            )
         print(json.dumps(result, indent=2))
         raise SystemExit(0 if result.get("contract_ok") else 1)
 

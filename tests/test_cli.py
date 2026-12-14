@@ -780,5 +780,117 @@ class SeniorEngineeringUpgradeTests(unittest.TestCase):
                 self.assertEqual(hits[0]["confidence"], "confirmed")
 
 
+class ApiEmulatorAndPathEnumTests(unittest.TestCase):
+    def test_build_parser_supports_api_module(self):
+        self.assertIn("api", SUPPORTED_MODULES)
+        args = build_parser().parse_args(["-t", "https://example.com", "-m", "api"])
+        self.assertEqual(args.module, "api")
+
+    def test_api_emulator_scan_reports_failure_when_unreachable(self):
+        result = scan_api_contract(
+            "http://127.0.0.1:1",
+            username="alice",
+            password="secret",
+        )
+        self.assertFalse(result["contract_ok"])
+        self.assertTrue(any(item.get("status") == 0 for item in result["findings"]))
+
+    def test_api_emulator_handles_invalid_ids_and_options(self):
+        import urllib.error
+        import urllib.request
+
+        state_path = "/tmp/cscan_api_emulator_err_test.json"
+        server = ApiEmulatorServer(("127.0.0.1", 0), state_file=state_path)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            login_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/auth/login",
+                data=b'{"username":"alice","password":"secret"}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(login_req, timeout=5) as resp:
+                import json
+                token = json.loads(resp.read().decode("utf-8"))["token"]
+
+            bad_id_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/users/notanint",
+                headers={"Authorization": f"Bearer {token}"},
+                method="GET",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx1:
+                urllib.request.urlopen(bad_id_req, timeout=5)
+            self.assertEqual(ctx1.exception.code, 400)
+
+            bad_page_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/users?page=abc",
+                headers={"Authorization": f"Bearer {token}"},
+                method="GET",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                urllib.request.urlopen(bad_page_req, timeout=5)
+            self.assertEqual(ctx2.exception.code, 400)
+
+            opt_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/health",
+                method="OPTIONS",
+            )
+            with urllib.request.urlopen(opt_req, timeout=5) as opt_resp:
+                self.assertEqual(opt_resp.status, 204)
+                self.assertIn("OPTIONS", opt_resp.headers.get("Allow", ""))
+        finally:
+            server.shutdown()
+            server.server_close()
+            try:
+                os.remove(state_path)
+            except FileNotFoundError:
+                pass
+
+    def test_path_api_enum_origin_normalization_and_soft404_fix(self):
+        import modules.path_api_enum as path_enum_mod
+
+        body_150 = '{"error":"missing"}' + (" " * 130)
+        api_body_150 = '{"status":"ok","items":[]}' + (" " * 124)
+
+        def fake_request(_method, url, **_kwargs):
+            if url.endswith("/api/v1"):
+                return SimpleNamespace(
+                    status_code=200,
+                    text=api_body_150,
+                    content=api_body_150.encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+            return SimpleNamespace(
+                status_code=404,
+                text=body_150,
+                content=body_150.encode(),
+                headers={"Content-Type": "application/json"},
+            )
+
+        with patch.object(path_enum_mod, "_request", side_effect=fake_request):
+            enum = path_enum_mod.APIEnumerator(
+                "https://example.com/search.php?q=1",
+                wordlist=["/api/v1", "/missing"],
+                workers=2,
+            )
+            self.assertEqual(enum.base_url, "https://example.com")
+            res = enum.enumerate()
+            self.assertEqual(res["endpoints_found"], 1)
+            self.assertEqual(res["endpoints"][0]["path"], "/api/v1")
+
+        with patch.object(path_enum_mod, "_request", return_value=None):
+            enum_down = path_enum_mod.APIEnumerator(
+                "https://unreachable.invalid",
+                wordlist=["/api/v1"],
+                workers=2,
+            )
+            res_down = enum_down.enumerate()
+            self.assertEqual(res_down["paths_checked"], 0)
+            self.assertEqual(res_down["endpoints_found"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

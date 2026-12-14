@@ -26,6 +26,7 @@ SUPPORTED_MODULES = {
     "dns": "DNS and host intelligence",
     "web": "Web vulnerability checks and header review",
     "crawl": "Crawler-based endpoint discovery",
+    "api": "Path and API endpoint enumeration",
     "active": "Authorized active vulnerability verification",
     "ssl": "TLS and certificate inspection",
     "ports": "Common-port and full-port discovery",
@@ -771,18 +772,37 @@ async def handle_api_enum():
         return
     _apply_stealth()
 
-    # Auto-load the extended wordlist if available, otherwise use built-in defaults
+    # Auto-load the extended wordlist and merge any crawler-discovered paths
     wl = _load_wordlist('api_paths.txt')
     if wl:
         info(f"Loaded {len(wl)} paths from api_paths.txt.")
+    else:
+        wl = []
+
+    crawl_data = SESSION['results'].get('crawl')
+    if isinstance(crawl_data, dict):
+        from urllib.parse import urlparse as _up
+        extra_paths = []
+        for ep in crawl_data.get('js_endpoints', []) or []:
+            p = _up(str(ep)).path
+            if p:
+                extra_paths.append(p)
+        for p in crawl_data.get('disallowed_paths', []) or []:
+            if p:
+                extra_paths.append(str(p))
+        if extra_paths:
+            wl = list(dict.fromkeys([*wl, *extra_paths]))
 
     timing = SESSION['stealth']['timing'] if SESSION['stealth']['enabled'] else 'normal'
     from modules.stealth import TIMING_PROFILES
-    workers = TIMING_PROFILES.get(timing, {}).get('workers', 15)
+    workers = min(TIMING_PROFILES.get(timing, {}).get('workers', 15), 15)
+    cookies = SESSION['auth'].get('cookies') or None
+    auth_header = SESSION['auth'].get('header') or None
 
     res = await _run_sync(enumerate_api, t, SESSION['use_ssl'],
-                          wordlist=wl, workers=workers, probe_methods=True,
-                          probe_unsafe_methods=False)
+                          wordlist=wl or None, workers=workers, probe_methods=True,
+                          probe_unsafe_methods=False,
+                          cookies=cookies, auth_header=auth_header)
     SESSION['results']['api_enum'] = res
     pause()
 
@@ -2017,6 +2037,7 @@ async def main():
         "web": handle_web_vuln,
         "dns": handle_dns,
         "crawl": handle_crawl,
+        "api": handle_api_enum,
         "active": handle_active_vuln,
         "ssl": handle_ssl,
         "ports": handle_port_common,

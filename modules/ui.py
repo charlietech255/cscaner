@@ -456,7 +456,7 @@ def _menu_groups() -> list:
         ]),
         ("CRAWLER & AUTH", M, [
             ("42", "Web Crawler (Discovery)"), ("43", "Auth / Session Config"),
-            ("44", "Path/API Enumerator"),
+            ("44", "Path/API Enumerator"),     ("45", "Mobile API Enumerator"),
         ]),
     ]
 

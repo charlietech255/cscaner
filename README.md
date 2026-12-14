@@ -352,7 +352,7 @@ Useful options:
 -t, --target URL          Hosted URL, hostname, or IP address
 -l, --targets-file PATH   Newline-delimited targets file (# comments allowed)
 --stdin                   Read newline-delimited targets from stdin
--m, --module NAME         dns, web, crawl, active, ssl, ports, nuclei, osint-origin, or auto
+-m, --module NAME         dns, web, crawl, api, active, ssl, ports, nuclei, osint-origin, or auto
 --concurrency N           Concurrent crawler worker threads (default: 8)
 --jsonl                   Emit one JSON object per target to stdout (logs go to stderr)
 -o, --output PATH         Write combined report (.json, .jsonl, .html, or .txt)

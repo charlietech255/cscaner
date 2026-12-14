@@ -1,18 +1,10 @@
 #!/usr/bin/env python3
 """
-CSCAN — Path / API Endpoint Enumerator (v2 — Smart False-Positive Filtering)
+CSCAN — Path / API Endpoint Enumerator (v2.2 — Smart False-Positive Filtering)
 
 Discovers REAL API endpoints and accessible paths on a target.
 Uses baseline fingerprinting to detect custom 404 pages that return HTTP 200,
 ensuring only genuinely valid endpoints are reported.
-
-Techniques:
-  1. Baseline calibration — requests random non-existent paths to learn
-     what the target's "not found" response looks like (body hash, size, keywords)
-  2. Similarity scoring — compares each response against baselines to filter soft-404s
-  3. Content-type aware detection (JSON/XML = likely API)
-  4. HTTP method probing (GET, POST, PUT, DELETE, PATCH, OPTIONS)
-  5. OpenAPI / Swagger spec auto-detection & route extraction
 """
 
 import re
@@ -21,10 +13,10 @@ import json
 import random
 import hashlib
 import string
-from urllib.parse import urlparse, urljoin
+import threading
+from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
-from difflib import SequenceMatcher
 
 import requests
 from urllib3.exceptions import InsecureRequestWarning
@@ -32,20 +24,23 @@ requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 from modules.stealth import StealthSession
 from modules.ui import (
-    section, ok, warn, alert, info, bold, divider,
-    progress_bar, print_table,
+    section, sub_header, ok, warn, alert, info, bold, divider,
+    kv_card, LiveProgress, progress_bar, print_table, truncate_plain,
     G, R, Y, C, M, W, B, BR, DM, RS
 )
 
 _stealth_session = None
 _insecure_ssl = False
 TIMEOUT = 8
+_last_http_error = None
+_thread_local = threading.local()
 
 
 # ── Stealth integration ───────────────────────────────────────────────────────
 def set_stealth_session(s):
     global _stealth_session
     _stealth_session = s
+
 
 def set_insecure_ssl(flag):
     global _insecure_ssl
@@ -55,6 +50,7 @@ def set_insecure_ssl(flag):
 # ── Default API path wordlist ─────────────────────────────────────────────────
 DEFAULT_API_PATHS = [
     "/api", "/api/", "/api/v1", "/api/v2", "/api/v3",
+    "/api.php", "/apiv1.php", "/api/v1.php", "/rest.php",
     "/v1", "/v2", "/v3",
     "/rest", "/rest/v1", "/rest/v2",
     "/graphql", "/graphql/console", "/gql",
@@ -103,36 +99,49 @@ DEFAULT_API_PATHS = [
     "/jsonapi", "/jsonapi/node",
 ]
 
+_DEFAULT_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                  'AppleWebKit/537.36 (KHTML, like Gecko) '
+                  'Chrome/124.0.0.0 Safari/537.36',
+    'Accept': 'application/json, text/html, */*',
+}
+
 
 # ── HTTP helper ───────────────────────────────────────────────────────────────
-def _request(method, url, timeout=TIMEOUT, allow_redirects=False):
-    """Make an HTTP request respecting stealth settings."""
+def _get_session() -> requests.Session:
+    sess = getattr(_thread_local, 'session', None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update(_DEFAULT_HEADERS)
+        _thread_local.session = sess
+    return sess
+
+
+def _request(method, url, timeout=TIMEOUT, allow_redirects=False, cookies=None, headers=None):
+    """Make an HTTP request respecting stealth settings and optional auth."""
+    global _last_http_error
     try:
+        _last_http_error = None
         kw = {
             'timeout': timeout,
             'allow_redirects': allow_redirects,
         }
+        if cookies:
+            kw['cookies'] = cookies
+        if headers:
+            kw['headers'] = headers
         if _stealth_session:
             fn = getattr(_stealth_session, method.lower(), _stealth_session.get)
             return fn(url, **kw)
 
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                          'AppleWebKit/537.36 (KHTML, like Gecko) '
-                          'Chrome/124.0.0.0 Safari/537.36',
-            'Accept': 'application/json, text/html, */*',
-        }
-        fn = getattr(requests, method.lower(), requests.get)
-        return fn(url, headers=headers, verify=not _insecure_ssl, **kw)
-    except Exception:
+        sess = _get_session()
+        return sess.request(method.upper(), url, verify=not _insecure_ssl, **kw)
+    except Exception as exc:
+        _last_http_error = f"{type(exc).__name__}: {exc}"
         return None
 
 
 # ── Soft-404 / Baseline Fingerprinting ────────────────────────────────────────
-# This is the core anti-false-positive system.
-# We probe random non-existent paths to learn what the server returns for
-# "not found" — even when it sends HTTP 200.
-
 _SOFT404_KEYWORDS = (
     'not found', 'page not found', '404', 'does not exist', 'no such page',
     'nothing here', 'page you requested', 'could not be found',
@@ -145,7 +154,6 @@ _SOFT404_KEYWORDS = (
 def _random_path() -> str:
     """Generate a clearly non-existent random path for baseline probing."""
     rand = ''.join(random.choices(string.ascii_lowercase + string.digits, k=12))
-    # Vary structure to detect path-prefix-based catch-alls
     templates = [
         f'/cscan_baseline_{rand}',
         f'/api/cscan_{rand}_nonexistent',
@@ -157,9 +165,7 @@ def _random_path() -> str:
 
 def _body_hash(text: str) -> str:
     """Hash the normalized body content for comparison."""
-    # Strip whitespace variations and normalize
     normalized = re.sub(r'\s+', ' ', text.strip().lower())
-    # Remove dynamic tokens (CSRF, nonce, timestamps)
     normalized = re.sub(r'[0-9a-f]{32,}', 'HASH', normalized)
     normalized = re.sub(r'\d{10,}', 'TIMESTAMP', normalized)
     return hashlib.md5(normalized.encode()).hexdigest()
@@ -177,9 +183,12 @@ class BaselineFingerprint:
     Used to detect soft-404s (custom 404 pages that return 200).
     """
 
-    def __init__(self, base_url: str, num_probes: int = 4):
+    def __init__(self, base_url: str, num_probes: int = 4,
+                 cookies: dict = None, headers: dict = None):
         self.base_url = base_url
-        self.fingerprints = []  # list of dicts with hash, size, title, status, keywords
+        self.cookies = cookies
+        self.headers = headers
+        self.fingerprints = []
         self._calibrate(num_probes)
 
     def _calibrate(self, num_probes: int):
@@ -187,14 +196,15 @@ class BaselineFingerprint:
         for _ in range(num_probes):
             path = _random_path()
             url = f'{self.base_url}{path}'
-            r = _request('GET', url, allow_redirects=True)
+            r = _request('GET', url, allow_redirects=True,
+                         cookies=self.cookies, headers=self.headers)
             if not r:
                 continue
 
             body = r.text or ''
             fp = {
                 'status': r.status_code,
-                'size': len(r.content),
+                'size': len(r.content or b''),
                 'hash': _body_hash(body),
                 'title': _extract_title(body),
                 'content_type': r.headers.get('Content-Type', '').lower(),
@@ -204,42 +214,36 @@ class BaselineFingerprint:
 
     def is_soft_404(self, resp) -> bool:
         """
-        Determine if a response is a soft-404 (custom not-found page disguised as 200).
-
-        Returns True if the response matches baseline fingerprints = fake/not-real endpoint.
+        Determine if a 200 OK response is a soft-404 (custom not-found page disguised as 200).
+        Only compares against baseline probes that also returned HTTP 200 so legitimate
+        200 OK endpoints are never falsely dropped because a 404 page happens to be similar in size.
         """
         if not resp or not self.fingerprints:
             return False
 
+        soft_fps = [fp for fp in self.fingerprints if fp.get('status') == 200]
         body = resp.text or ''
         resp_hash = _body_hash(body)
-        resp_size = len(resp.content)
+        resp_size = len(getattr(resp, 'content', None) or body.encode('utf-8', errors='ignore'))
         resp_title = _extract_title(body)
         resp_ct = resp.headers.get('Content-Type', '').lower()
 
-        for fp in self.fingerprints:
-            # Exact body hash match → definitely soft-404
+        for fp in soft_fps:
             if resp_hash == fp['hash']:
                 return True
 
-            # Same title as baseline (and title is not empty/generic)
             if fp['title'] and resp_title == fp['title']:
-                # Also check size is within 15% tolerance
                 if fp['size'] > 0:
-                    ratio = resp_size / fp['size'] if fp['size'] else 0
+                    ratio = resp_size / fp['size']
                     if 0.85 <= ratio <= 1.15:
                         return True
 
-            # Size match within tight tolerance (±50 bytes) AND same content-type
             if abs(resp_size - fp['size']) < 50 and resp_ct == fp['content_type']:
-                # Additional check: body similarity
-                if fp['size'] > 100:  # only if bodies are non-trivial
+                if fp['size'] > 100:
                     return True
 
-        # Check for soft-404 keyword indicators in body
         body_lower = body[:2000].lower()
         if any(kw in body_lower for kw in _SOFT404_KEYWORDS):
-            # Only flag if it's an HTML response (APIs might legitimately say "not found")
             if 'html' in resp_ct:
                 return True
 
@@ -250,7 +254,6 @@ class BaselineFingerprint:
         if not self.fingerprints:
             return {
                 'probes': 0,
-                'type': 'unknown',
                 'statuses': [],
                 'avg_size': 0,
                 'has_catch_all': False,
@@ -268,7 +271,6 @@ class BaselineFingerprint:
 
 
 # ── Response validation helpers ───────────────────────────────────────────────
-
 def _is_api_response(resp) -> bool:
     """Determine if a response looks like a real API endpoint."""
     if not resp:
@@ -276,9 +278,8 @@ def _is_api_response(resp) -> bool:
     ct = resp.headers.get('Content-Type', '').lower()
     if any(t in ct for t in ('json', 'xml', 'graphql')):
         return True
-    # Try to parse as JSON
     try:
-        json.loads(resp.text[:5000])
+        json.loads((resp.text or '')[:5000])
         return True
     except (json.JSONDecodeError, ValueError):
         pass
@@ -292,46 +293,67 @@ def _classify_endpoint(path, resp) -> str:
 
     if 'swagger' in path_lower or 'openapi' in path_lower or 'api-docs' in path_lower:
         return 'DOCUMENTATION'
-    elif 'graphql' in path_lower or 'gql' in path_lower:
+    if 'graphql' in path_lower or 'gql' in path_lower:
         return 'GRAPHQL'
-    elif any(w in path_lower for w in ('auth', 'login', 'token', 'oauth', 'register')):
+    if any(w in path_lower for w in ('auth', 'login', 'token', 'oauth', 'register')):
         return 'AUTHENTICATION'
-    elif any(w in path_lower for w in ('admin', 'internal', 'debug', 'actuator')):
+    if any(w in path_lower for w in ('admin', 'internal', 'debug', 'actuator')):
         return 'ADMIN/DEBUG'
-    elif any(w in path_lower for w in ('health', 'status', 'ping', 'ready', 'metrics')):
+    if any(w in path_lower for w in ('health', 'status', 'ping', 'ready', 'metrics')):
         return 'HEALTH/MONITORING'
-    elif any(w in path_lower for w in ('upload', 'file', 'storage', 'media', 'image')):
+    if any(w in path_lower for w in ('upload', 'file', 'storage', 'media', 'image')):
         return 'FILE HANDLING'
-    elif any(w in path_lower for w in ('webhook', 'hook', 'callback')):
+    if any(w in path_lower for w in ('webhook', 'hook', 'callback')):
         return 'WEBHOOK'
-    elif 'json' in ct or 'xml' in ct:
+    if 'json' in ct or 'xml' in ct:
         return 'API'
-    elif 'html' in ct:
+    if 'html' in ct:
         return 'WEB PAGE'
-    else:
-        return 'ENDPOINT'
+    return 'ENDPOINT'
 
 
-def _probe_methods(url, include_unsafe: bool = False) -> list:
+def _probe_methods(url, include_unsafe: bool = False, cookies: dict = None, headers: dict = None) -> list:
     """Discover methods without mutating state unless explicitly requested."""
     allowed = []
-    r = _request('OPTIONS', url, timeout=5)
+    r = _request('OPTIONS', url, timeout=5, cookies=cookies, headers=headers)
     if r and r.status_code < 400:
         allow_header = r.headers.get('Allow', '')
         if allow_header:
             advertised = [m.strip().upper() for m in allow_header.split(',')]
             safe = {'GET', 'HEAD', 'OPTIONS'}
-            allowed.extend(method for method in advertised
-                           if method in safe or include_unsafe)
+            allowed.extend(method for method in advertised if method in safe or include_unsafe)
 
     methods = ('GET', 'HEAD')
     if include_unsafe:
         methods += ('POST', 'PUT', 'DELETE', 'PATCH')
     for method in methods:
-        r = _request(method, url, timeout=5)
+        r = _request(method, url, timeout=5, cookies=cookies, headers=headers)
         if r and r.status_code < 405:
             allowed.append(method)
     return list(dict.fromkeys(allowed))
+
+
+def _normalize_origin(base_url: str) -> str:
+    """Strip path/query/fragment so endpoint paths always append to the target origin."""
+    parsed = urlparse(base_url)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return base_url.rstrip('/')
+
+
+def _normalize_wordlist(wordlist: list | None) -> list[str]:
+    seen = set()
+    normalized = []
+    for raw in wordlist or DEFAULT_API_PATHS:
+        item = str(raw or '').strip()
+        if not item or item.startswith('#'):
+            continue
+        if not item.startswith('/'):
+            item = '/' + item
+        if item not in seen:
+            seen.add(item)
+            normalized.append(item)
+    return normalized
 
 
 # ── Main enumeration logic ────────────────────────────────────────────────────
@@ -344,74 +366,71 @@ class APIEnumerator:
     def __init__(self, base_url: str, wordlist: list = None,
                  workers: int = 15, probe_methods: bool = False,
                  probe_unsafe_methods: bool = False,
-                 timeout: int = TIMEOUT):
-        self.base_url = base_url.rstrip('/')
-        self.wordlist = wordlist or DEFAULT_API_PATHS
-        self.workers = workers
+                 timeout: int = TIMEOUT,
+                 cookies: dict = None, auth_header: str = None):
+        self.base_url = _normalize_origin(base_url)
+        self.wordlist = _normalize_wordlist(wordlist)
+        self.workers = max(1, int(workers or 1))
         self.probe_methods = probe_methods
         self.probe_unsafe_methods = probe_unsafe_methods
         self.timeout = timeout
+        self.cookies = cookies or None
+        self.headers = {'Authorization': auth_header} if auth_header else None
 
         # Results
         self.found_endpoints = []
-        self.soft404_filtered = 0    # count of soft-404s we caught
+        self.soft404_filtered = 0
         self.spec_urls = []
         self.total_checked = 0
         self.start_time = None
         self.baseline = None
+        self._lock = threading.Lock()
 
     def _check_path(self, path: str) -> dict | None:
         """Check a single path. Returns endpoint info or None."""
         url = f'{self.base_url}{path}'
-        r = _request('GET', url, timeout=self.timeout)
+        r = _request('GET', url, timeout=self.timeout, cookies=self.cookies, headers=self.headers)
         if not r:
             return None
 
         status = r.status_code
-
-        # Hard 404/5xx = definitely not found
         if status in (404, 410, 502, 503, 504):
             return None
 
-        # ── SOFT-404 DETECTION ────────────────────────────────────────────────
-        # This is the key improvement: catch custom 404 pages returning 200
         if status == 200 and self.baseline and self.baseline.is_soft_404(r):
-            self.soft404_filtered += 1
+            with self._lock:
+                self.soft404_filtered += 1
             return None
 
         ct = r.headers.get('Content-Type', '').lower()
 
-        # For 200 responses, do additional validation
         if status == 200:
             body = r.text or ''
             body_lower = body[:3000].lower()
 
-            # Empty body with HTML content type = likely catch-all
             if 'html' in ct and len(body.strip()) < 50:
-                self.soft404_filtered += 1
+                with self._lock:
+                    self.soft404_filtered += 1
                 return None
 
-            # Check if response body is just a redirect page
             if 'html' in ct and '<meta http-equiv="refresh"' in body_lower:
-                # It's a meta-redirect — might be a soft-404 redirect
                 if any(kw in body_lower for kw in _SOFT404_KEYWORDS):
-                    self.soft404_filtered += 1
+                    with self._lock:
+                        self.soft404_filtered += 1
                     return None
 
-        # Build endpoint info
         endpoint = {
             'path': path,
             'url': url,
             'status': status,
             'content_type': ct,
-            'size': len(r.content),
+            'size': len(getattr(r, 'content', None) or b''),
             'is_api': _is_api_response(r),
             'category': _classify_endpoint(path, r),
             'methods': ['GET'],
             'headers': dict(r.headers),
         }
 
-        # Check for interesting headers
         interesting_headers = {}
         for h in ('X-Powered-By', 'Server', 'X-Request-Id', 'X-RateLimit-Limit',
                   'X-API-Version', 'Access-Control-Allow-Origin',
@@ -421,16 +440,15 @@ class APIEnumerator:
                 interesting_headers[h] = val
         endpoint['interesting_headers'] = interesting_headers
 
-        # If it's a spec file, store it specially
-        if any(w in path.lower() for w in ('swagger', 'openapi', 'api-docs')):
-            if status == 200:
+        if any(w in path.lower() for w in ('swagger', 'openapi', 'api-docs')) and status == 200:
+            with self._lock:
                 self.spec_urls.append(url)
-                try:
-                    spec = json.loads(r.text)
-                    paths = spec.get('paths', {})
-                    endpoint['spec_routes'] = list(paths.keys())[:50]
-                except (json.JSONDecodeError, ValueError):
-                    pass
+            try:
+                spec = json.loads(r.text)
+                paths = spec.get('paths', {})
+                endpoint['spec_routes'] = list(paths.keys())[:50]
+            except (json.JSONDecodeError, ValueError):
+                pass
 
         return endpoint
 
@@ -438,66 +456,77 @@ class APIEnumerator:
         """Run the full API enumeration scan."""
         self.start_time = time.time()
         section("PATH / API ENDPOINT ENUMERATOR")
-        info(f"Target       : {BR}{W}{self.base_url}{RS}")
-        info(f"Wordlist     : {BR}{W}{len(self.wordlist)} paths{RS}")
-        info(f"Workers      : {BR}{W}{self.workers}{RS}")
-        info(f"Method Probe : {BR}{W}{'ON' if self.probe_methods else 'OFF'}{RS}")
+        cfg_items = [
+            ("Target", f"{BR}{W}{self.base_url}{RS}"),
+            ("Scope", f"{W}{len(self.wordlist)} paths  {DM}·{RS}  {W}{self.workers} workers{RS}"),
+            ("Methods", f"{C}{'ON' if self.probe_methods else 'OFF'}{RS}"),
+        ]
+        if self.cookies or self.headers:
+            cfg_items.append(("Auth", f"{G}Configured{RS}"))
+        kv_card("API SCAN CONFIG", cfg_items, accent=C)
         print()
 
         # ── Phase 0: Baseline calibration (anti-false-positive) ───────────────
-        bold("Phase 0: Calibrating baseline (detecting custom 404 pages)...")
-        self.baseline = BaselineFingerprint(self.base_url, num_probes=4)
+        info("Calibrating baseline (detecting soft-404 / catch-all routing)...")
+        self.baseline = BaselineFingerprint(
+            self.base_url, num_probes=4, cookies=self.cookies, headers=self.headers
+        )
         bl_info = self.baseline.get_baseline_info()
 
-        if bl_info['has_catch_all']:
-            warn(f"Target returns HTTP 200 for non-existent paths (soft-404 / catch-all detected)")
-            info(f"Baseline: {bl_info['probes']} probes, avg size {bl_info['avg_size']} bytes")
-            info("Soft-404 filtering is ACTIVE — false positives will be suppressed.")
+        if bl_info['probes'] == 0:
+            seed = _request('GET', self.base_url, timeout=self.timeout,
+                            cookies=self.cookies, headers=self.headers)
+            if seed is None:
+                alert(f"Target unreachable — {_last_http_error or 'connection failed'}.")
+                warn("Verify the target URL/port, TLS flag (--insecure), or network connectivity.")
+                return self._build_result(time.time() - self.start_time, set())
+            warn("Baseline probes failed, but target root responded — continuing with path scan.")
+        elif bl_info['has_catch_all']:
+            warn("Catch-all / soft-404 detected (non-existent paths return HTTP 200).")
+            info(f"Baseline: {bl_info['probes']} probes, avg {bl_info['avg_size']}B — filtering active.")
         else:
-            ok(f"Target returns proper 404 for non-existent paths. Baseline recorded.")
+            ok("Baseline calibrated (target returns clean 404s for missing paths).")
         print()
 
         # ── Phase 1: Path discovery ───────────────────────────────────────────
-        bold("Phase 1: Discovering real endpoints...")
-        print()
+        with LiveProgress(total=len(self.wordlist), label="scanning paths") as prog:
+            with ThreadPoolExecutor(max_workers=self.workers) as executor:
+                futures = {executor.submit(self._check_path, path): path for path in self.wordlist}
+                total = len(futures)
+                for done, future in enumerate(as_completed(futures), 1):
+                    path = futures[future]
+                    self.total_checked += 1
+                    prog.update(current=done, total=total, label=path)
+                    try:
+                        result = future.result()
+                    except Exception:
+                        result = None
+                    if result:
+                        self.found_endpoints.append(result)
+            prog.finish(f"Checked {self.total_checked} path(s) in {C}{prog.elapsed:.1f}s{RS}")
 
-        with ThreadPoolExecutor(max_workers=self.workers) as executor:
-            futures = {}
-            for path in self.wordlist:
-                f = executor.submit(self._check_path, path)
-                futures[f] = path
-
-            done = 0
-            total = len(futures)
-            for future in as_completed(futures):
-                done += 1
-                self.total_checked += 1
-                progress_bar(done, total, 'scanning paths')
-                result = future.result()
-                if result:
-                    self.found_endpoints.append(result)
-
-        print('\n')
         if self.soft404_filtered:
             info(f"Filtered {self.soft404_filtered} soft-404 false positive(s)")
 
         # ── Phase 2: Method probing on discovered endpoints ───────────────────
         if self.probe_methods and self.found_endpoints:
-            bold("Phase 2: Probing allowed HTTP methods...")
-            print()
-            for i, ep in enumerate(self.found_endpoints):
-                progress_bar(i + 1, len(self.found_endpoints), 'probing methods')
-                methods = _probe_methods(ep['url'], self.probe_unsafe_methods)
-                if methods:
-                    ep['methods'] = methods
-            print('\n')
+            with LiveProgress(total=len(self.found_endpoints), label="probing methods") as prog:
+                for i, ep in enumerate(self.found_endpoints, 1):
+                    prog.update(current=i, total=len(self.found_endpoints), label=ep['path'])
+                    methods = _probe_methods(
+                        ep['url'], self.probe_unsafe_methods,
+                        cookies=self.cookies, headers=self.headers,
+                    )
+                    if methods:
+                        ep['methods'] = methods
+                prog.finish(f"Probed HTTP methods for {len(self.found_endpoints)} endpoint(s)")
 
         # ── Phase 3: Extract routes from discovered API specs ─────────────────
         spec_routes = set()
         if self.spec_urls:
-            bold("Phase 3: Extracting routes from API specs...")
+            info("Extracting routes from discovered OpenAPI/Swagger specs...")
             for spec_url in self.spec_urls:
-                r = _request('GET', spec_url)
+                r = _request('GET', spec_url, cookies=self.cookies, headers=self.headers)
                 if r and r.status_code == 200:
                     try:
                         spec = json.loads(r.text)
@@ -507,15 +536,16 @@ class APIEnumerator:
                         pass
             if spec_routes:
                 ok(f"Extracted {len(spec_routes)} route(s) from API specification(s)")
-                new_paths = [p for p in spec_routes
-                             if p not in [ep['path'] for ep in self.found_endpoints]]
+                live_set = {ep['path'] for ep in self.found_endpoints}
+                new_paths = [p for p in spec_routes if p not in live_set]
                 if new_paths:
-                    info(f"Probing {len(new_paths)} newly discovered spec routes...")
                     with ThreadPoolExecutor(max_workers=self.workers) as executor:
-                        futures = {executor.submit(self._check_path, p): p
-                                   for p in new_paths[:100]}
+                        futures = {executor.submit(self._check_path, p): p for p in new_paths[:100]}
                         for future in as_completed(futures):
-                            result = future.result()
+                            try:
+                                result = future.result()
+                            except Exception:
+                                result = None
                             if result:
                                 self.found_endpoints.append(result)
 
@@ -525,70 +555,50 @@ class APIEnumerator:
         return self._build_result(elapsed, spec_routes)
 
     def _print_report(self, elapsed: float, spec_routes: set):
-        """Print a formatted report of findings."""
-        divider()
-        section("API ENUMERATION REPORT")
-        print()
-        ok(f"Paths checked       : {self.total_checked}")
-        ok(f"Real endpoints      : {len(self.found_endpoints)}")
-        ok(f"Soft-404s filtered  : {self.soft404_filtered}")
-        ok(f"API specs found     : {len(self.spec_urls)}")
-        ok(f"Spec routes         : {len(spec_routes)}")
-        ok(f"Time elapsed        : {elapsed:.1f}s")
-        print()
+        """Print a responsive Termux-friendly report of API findings."""
+        summary_items = [
+            ("Checked",   f"{BR}{W}{self.total_checked}{RS}"),
+            ("Found",     f"{BR}{G}{len(self.found_endpoints)}{RS}"),
+            ("Soft-404s", f"{DM}{self.soft404_filtered}{RS}"),
+            ("Specs",     f"{BR}{C}{len(self.spec_urls)}{RS}"),
+        ]
+        if spec_routes:
+            summary_items.append(("Spec Routes", f"{BR}{W}{len(spec_routes)}{RS}"))
+        summary_items.append(("Elapsed", f"{C}{elapsed:.1f}s{RS}"))
+        kv_card("API ENUMERATION SUMMARY", summary_items, accent=G if self.found_endpoints else Y, compact_pairs=True)
 
         if not self.found_endpoints:
-            warn("No real endpoints discovered. Target may block all probes.")
+            warn("No live API endpoints discovered in this wordlist.")
             return
 
-        # Group by category
-        categories = {}
-        for ep in self.found_endpoints:
-            cat = ep['category']
-            if cat not in categories:
-                categories[cat] = []
-            categories[cat].append(ep)
+        sub_header("Discovered Endpoints", str(len(self.found_endpoints)))
+        rows = []
+        for ep in sorted(self.found_endpoints, key=lambda e: (e['status'], e['path'])):
+            status = ep['status']
+            col = G if status == 200 else (Y if status in (301, 302, 307, 308) else (R if status in (401, 403) else W))
+            code_cell = f"{BR}{col}{status}{RS}"
+            path_cell = f"{W}{ep['path']}{RS}" + (f" {C}[API]{RS}" if ep.get('is_api') else "")
+            meth_cell = f"{DM}{','.join(ep.get('methods', ['GET']))}{RS}"
+            rows.append([code_cell, path_cell, meth_cell])
+        print_table(["Code", "Endpoint", "Methods"], rows)
 
-        for cat, endpoints in sorted(categories.items()):
-            print(f"\n  {BR}{M}  [{cat}] ({len(endpoints)} endpoint(s)){RS}")
-            for ep in endpoints:
-                status = ep['status']
-                if status == 200:
-                    status_color = G
-                elif status in (301, 302, 307):
-                    status_color = Y
-                elif status in (401, 403):
-                    status_color = R
-                else:
-                    status_color = W
-
-                api_flag = f" {C}[API]{RS}" if ep['is_api'] else ""
-                methods_str = ','.join(ep['methods'])
-                print(f"    {status_color}[{status}]{RS} {W}{ep['path']}{RS}"
-                      f"  {DM}({methods_str}){RS}"
-                      f"  {DM}{ep['content_type'][:30]}{RS}{api_flag}")
-
-                for h, v in ep.get('interesting_headers', {}).items():
-                    print(f"         {DM}↳ {h}: {v[:60]}{RS}")
-
-        # Highlight security-sensitive findings
-        sensitive = [ep for ep in self.found_endpoints
-                     if ep['category'] in ('ADMIN/DEBUG', 'AUTHENTICATION')
-                     or ep['status'] == 200 and any(w in ep['path'].lower()
-                         for w in ('.env', 'debug', 'actuator', 'internal'))]
+        sensitive = [
+            ep for ep in self.found_endpoints
+            if ep['category'] in ('ADMIN/DEBUG', 'AUTHENTICATION')
+            or (ep['status'] == 200 and any(w in ep['path'].lower() for w in ('.env', 'debug', 'actuator', 'internal')))
+        ]
         if sensitive:
-            print(f"\n  {BR}{R}  ⚠ SECURITY-SENSITIVE ENDPOINTS:{RS}")
+            sub_header("Security-Sensitive Endpoints", str(len(sensitive)))
             for ep in sensitive:
-                print(f"    {R}◆{RS} {W}{ep['path']}{RS} → {Y}Status {ep['status']}{RS}")
+                print(f"  {BR}{R}◆{RS} {W}{ep['path']}{RS} {DM}→ HTTP {ep['status']} ({ep['category']}){RS}")
 
-        # Show spec routes that are documented but not live
         if spec_routes:
             live_paths = {ep['path'] for ep in self.found_endpoints}
             documented_only = spec_routes - live_paths
             if documented_only:
-                print(f"\n  {BR}{C}  Documented but unreachable ({len(documented_only)}):{RS}")
-                for route in sorted(documented_only)[:20]:
-                    print(f"    {DM}•{RS} {W}{route}{RS}")
+                sub_header("Documented Spec Routes (Unchecked/404)", str(len(documented_only)))
+                for route in sorted(documented_only)[:15]:
+                    print(f"  {DM}•{RS} {W}{truncate_plain(route, 40)}{RS}")
 
     def _build_result(self, elapsed: float, spec_routes: set) -> dict:
         """Build structured result dict for session storage."""
@@ -626,21 +636,12 @@ class APIEnumerator:
 # ── Public interface ──────────────────────────────────────────────────────────
 def enumerate_api(target: str, use_ssl: bool = False, wordlist: list = None,
                   workers: int = 15, probe_methods: bool = False,
-                  probe_unsafe_methods: bool = False) -> dict:
+                  probe_unsafe_methods: bool = False,
+                  cookies: dict = None, auth_header: str = None) -> dict:
     """
     Enumerate API endpoints and paths on a target.
     Uses baseline fingerprinting to eliminate false positives from
     custom 404 pages that return HTTP 200.
-
-    Args:
-        target: Domain or URL to scan
-        use_ssl: Use HTTPS if target doesn't specify protocol
-        wordlist: Custom list of paths to check (uses built-in if None)
-        workers: Number of concurrent threads
-        probe_methods: Whether to probe allowed HTTP methods per endpoint
-
-    Returns:
-        Dict with all discovered endpoints and metadata
     """
     if target.startswith(('http://', 'https://')):
         base = target.rstrip('/')
@@ -654,5 +655,7 @@ def enumerate_api(target: str, use_ssl: bool = False, wordlist: list = None,
         workers=workers,
         probe_methods=probe_methods,
         probe_unsafe_methods=probe_unsafe_methods,
+        cookies=cookies,
+        auth_header=auth_header,
     )
     return enumerator.enumerate()
