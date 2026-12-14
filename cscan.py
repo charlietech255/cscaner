@@ -195,33 +195,29 @@ def run_language_picker():
     """
     cls()
 
-    # Bilingual header — shown before any language is chosen
+    # Bilingual header — responsive on both mobile Termux and desktop
+    section("LANGUAGE SELECTION  /  CHAGUA LUGHA")
     print(f"""
-{BR}{C}  ╔══════════════════════════════════════════════════════════╗
-  ║        LANGUAGE SELECTION  /  CHAGUA LUGHA              ║
-  ╚══════════════════════════════════════════════════════════╝{RS}
-
-  {W}Welcome to CSCAN!  /  Karibu CSCAN!{RS}
+  {BR}{W}Welcome to CSCAN!  /  Karibu CSCAN!{RS}
 
   {C}Please choose your preferred language.
   Tafadhali chagua lugha unayopendelea.{RS}
 
   {BR}{G}[1]{RS}  English
   {BR}{G}[2]{RS}  Kiswahili
-
 """)
 
-    raw = input(f"  {BR}{M}[>]{RS} {BR}{W}Enter choice / Ingiza chaguo [1/2]: {RS}").strip()
+    raw = input(f"  {BR}{M}❯{RS} {BR}{W}Enter choice / Ingiza chaguo [1/2]: {RS}").strip()
 
     if raw == '2':
         save_language('sw')
-        print(f"\n  {BR}{G}[OK]{RS}  Kiswahili imechaguliwa. / Kiswahili selected.")
+        ok("Kiswahili imechaguliwa. / Kiswahili selected.")
     else:
         save_language('en')
         if raw != '1':
-            print(f"\n  {BR}{Y}[!]{RS}  Invalid choice — using English.")
+            warn("Invalid choice — using English.")
         else:
-            print(f"\n  {BR}{G}[OK]{RS}  English selected.")
+            ok("English selected.")
 
     time.sleep(1)
 
@@ -320,28 +316,29 @@ def _apply_stealth():
 
 
 def show_status():
-    """Show current session status bar."""
-    from modules.ui import DM, C, BR, W, G, Y, M, RS, T
-    t   = SESSION['target'] or f"{DM}{T('status_not_set')}{RS}"
-    ip  = SESSION['ip']     or f"{DM}{T('status_unknown')}{RS}"
-    ssl = f"{G}HTTPS{RS}" if SESSION['use_ssl'] else f"{Y}HTTP{RS}"
-    ai  = f"{M}ON{RS}" if SESSION['gemini_key'] else f"{DM}OFF{RS}"
-    st  = f"{G}ON{RS}" if SESSION['stealth']['enabled'] else f"{DM}OFF{RS}"
-    
-    dur = ''
+    """Show current session status in a responsive HUD card."""
+    t   = f"{C}{SESSION['target']}{RS}" if SESSION['target'] else f"{DM}{T('status_not_set')}{RS}"
+    ip  = f"{W}{SESSION['ip']}{RS}" if SESSION['ip'] else f"{DM}{T('status_unknown')}{RS}"
+    ssl = f"{BR}{G}HTTPS{RS}" if SESSION['use_ssl'] else f"{BR}{Y}HTTP{RS}"
+    ai  = f"{BR}{M}ON{RS}" if SESSION['gemini_key'] else f"{DM}OFF{RS}"
+    st  = f"{BR}{G}ON{RS}" if SESSION['stealth']['enabled'] else f"{DM}OFF{RS}"
+
+    dur_tag = ''
     if SESSION['start_time']:
         secs = int(time.time() - SESSION['start_time'])
-        dur  = f"   {BR}{W}TIME:{RS} {secs}s"
+        dur_tag = f"{secs}s"
 
-    # Show origin IP in status if found
-    origin_display = ""
+    items = [("Target", t)]
     if 'origin_ip' in SESSION['results']:
         origin_res = SESSION['results']['origin_ip']
         if origin_res and hasattr(origin_res, 'confirmed') and origin_res.confirmed():
             real_ip = origin_res.confirmed()[0].ip
-            origin_display = f"   {BR}{R}REAL IP:{RS} {real_ip}"
+            items.append(("Real IP", f"{BR}{R}{real_ip}{RS}"))
 
-    print(f"\n  {BR}{W}TARGET:{RS} {C}{t}{RS}   {BR}{W}IP:{RS} {ip}{origin_display}   {BR}{W}PROTO:{RS} {ssl}   {BR}{W}STEALTH:{RS} {st}   {BR}{W}AI:{RS} {ai}{dur}")
+    items.append(("Network", f"{ip}  {DM}·{RS}  {ssl}"))
+    items.append(("Modes", f"Stealth {st}  {DM}·{RS}  AI {ai}"))
+    print()
+    kv_card("SESSION", items, right_tag=dur_tag, accent=C)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1204,17 +1201,21 @@ def _active_vuln_summary(result: dict) -> tuple[str, str]:
 
 
 def _print_auto_summary(target, results, elapsed, wafs_found=None, cf_bypassed=False):
-    section(f"{T('auto_summary_title')} — {target}")
-    print(f"\n  {DM}{T('auto_completed', s=f'{elapsed:.1f}')}  |  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}{RS}\n")
+    section(
+        f"{T('auto_summary_title')}",
+        subtitle=f"{target}  ·  {elapsed:.1f}s  ·  {datetime.now().strftime('%H:%M:%S')}",
+    )
+    print()
 
-    # WAF evasion summary row
+    # WAF evasion summary card
     if wafs_found:
         waf_names = ', '.join(w.upper() for w in wafs_found)
-        print(f"  {BR}{Y}◈{RS}  WAF Detected    : {Y}{waf_names}{RS}")
-        cf_status = f"{G}BYPASSED via cf_clearance{RS}" if cf_bypassed else f"{Y}stealth-headers only{RS}"
+        waf_items = [("WAF", f"{BR}{Y}{waf_names}{RS}")]
         if 'cloudflare' in wafs_found:
-            print(f"  {BR}{Y}◈{RS}  CF Bypass       : {cf_status}")
-        print(f"  {BR}{G}◈{RS}  Evasion Applied : stealth timing + path mutation + adaptive backoff")
+            cf_status = f"{BR}{G}BYPASSED (cf_clearance){RS}" if cf_bypassed else f"{Y}stealth headers{RS}"
+            waf_items.append(("CF Bypass", cf_status))
+        waf_items.append(("Evasion", f"{G}stealth timing + path mutation{RS}"))
+        kv_card("WAF EVASION", waf_items, accent=Y)
         print()
 
     # DNS (dynamic label match)
@@ -1354,9 +1355,10 @@ async def handle_export():
 
     reports_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reports')
     os.makedirs(reports_dir, exist_ok=True)
-    ts   = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    ts        = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     json_name = os.path.join(reports_dir, f"cscan_report_{ts}.json")
     txt_name  = os.path.join(reports_dir, f"cscan_report_{ts}.txt")
+    html_name = os.path.join(reports_dir, f"cscan_report_{ts}.html")
 
     export = {
         'target':    SESSION['target'],
@@ -1366,88 +1368,34 @@ async def handle_export():
         'results':   {k: _clean(v, k) for k, v in SESSION['results'].items()},
     }
 
-    # Generate well-formatted TXT report
-    lines = []
-    lines.append("============================================================")
-    lines.append("                 CSCAN SECURITY REPORT")
-    lines.append("============================================================")
-    lines.append(f"Target:      {export.get('target', 'N/A')}")
-    lines.append(f"IP Address:  {export.get('ip', 'N/A')}")
-    lines.append(f"Timestamp:   {export.get('timestamp', 'N/A')}")
-    lines.append("============================================================\n")
-
-    # Build Executive Summary
-    total_critical = 0
-    total_high = 0
-    open_ports = 0
-    cves_found = 0
-    
-    auto_res = export['results'].get('auto_scan', {})
-    for key, val in auto_res.items():
-        if 'Web Vuln Scan' in key and isinstance(val, dict):
-            total_critical += len(val.get('critical', []))
-            total_high += len(val.get('high', []))
-        if 'Port Scan' in key and isinstance(val, list):
-            open_ports += len(val)
-        if 'CVE Auto-Mapping' in key and isinstance(val, dict):
-            for tech_data in val.values():
-                cves_found += len(tech_data.get('cves', []))
-
-    lines.append("[EXECUTIVE SUMMARY]")
-    lines.append("-" * 60)
-    lines.append(f"  - Critical Exposures : {total_critical}")
-    lines.append(f"  - High Exposures     : {total_high}")
-    lines.append(f"  - Open Ports         : {open_ports}")
-    lines.append(f"  - Vulnerable CVEs    : {cves_found}")
-    lines.append("\n")
-
-    def _format_value(val, indent=2):
-        ind = " " * indent
-        if isinstance(val, dict):
-            for k, v in val.items():
-                if not v and v is not False and v != 0:
-                    continue
-                if isinstance(v, (dict, list)):
-                    lines.append(f"{ind}- {k}:")
-                    _format_value(v, indent + 4)
-                else:
-                    lines.append(f"{ind}- {k}: {v}")
-        elif isinstance(val, list):
-            for i in val:
-                # If the item was originally a tuple (converted to list of length 2 or 3)
-                if isinstance(i, list) and len(i) in (2, 3) and not isinstance(i[0], (dict, list)):
-                    if len(i) == 2:
-                        lines.append(f"{ind}* {i[0]}: {i[1]}")
-                    else:
-                        lines.append(f"{ind}* {i[0]}: {i[1]} ({i[2]})")
-                elif isinstance(i, (dict, list)):
-                    _format_value(i, indent + 2)
-                else:
-                    lines.append(f"{ind}* {i}")
-        else:
-            lines.append(f"{ind}{val}")
-
-    for module, data in export['results'].items():
-        if not data and data is not False and data != 0: 
-            lines.append(f"[{module.upper()}]")
-            lines.append("-" * 60)
-            lines.append("  - No findings (Clean / Empty)\n")
-            continue
-            
-        lines.append(f"[{module.upper()}]")
-        lines.append("-" * 60)
-        _format_value(data, 2)
-        lines.append("")
+    from modules.report_builder import extract_report_metrics, render_html_report, render_txt_report
+    metrics = extract_report_metrics(export['results'])
+    txt_body = render_txt_report(
+        target=export.get('target') or 'N/A',
+        results=export['results'],
+        ip=export.get('ip'),
+        timestamp=export.get('timestamp'),
+    )
+    html_body = render_html_report(
+        target=export.get('target') or 'N/A',
+        results=export['results'],
+        ip=export.get('ip'),
+        timestamp=export.get('timestamp'),
+    )
 
     try:
-        # Save JSON
         with open(json_name, 'w', encoding='utf-8') as f:
             json.dump(export, f, indent=2)
-        # Save TXT
         with open(txt_name, 'w', encoding='utf-8') as f:
-            f.write("\n".join(lines))
-        
-        ok(f"{T('export_ok')} {BR}{G}{txt_name}{RS} (and .json)")
+            f.write(txt_body)
+        with open(html_name, 'w', encoding='utf-8') as f:
+            f.write(html_body)
+
+        kv_card("EXPORTED REPORTS", [
+            ("HTML", f"{BR}{G}{html_name}{RS}"),
+            ("TXT",  f"{BR}{C}{txt_name}{RS}"),
+            ("JSON", f"{DM}{json_name}{RS}"),
+        ], right_tag=metrics['risk_level'], accent=G)
     except Exception as e:
         alert(f"{T('export_fail')} {e}")
     pause()

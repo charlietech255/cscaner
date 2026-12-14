@@ -23,8 +23,9 @@ requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 from modules.stealth import StealthSession
 from modules.ui import (
-    section, ok, warn, alert, info, critical, bold, divider,
-    progress_bar, G, R, Y, C, M, W, BR, DM, RS
+    section, sub_header, ok, warn, alert, info, critical, bold, divider,
+    kv_card, finding_card, LiveProgress, progress_bar, progress_done,
+    G, R, Y, C, M, W, BR, DM, RS
 )
 
 WORDLISTS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'wordlists')
@@ -1037,10 +1038,22 @@ def _active_vuln_scan_impl(
                                   if url in (u_list if isinstance(u_list, list) else [u_list])]
                     test_targets.append({'url': url, 'params': url_params})
 
-        # Also add form-based targets
-        forms = crawl_data.get('forms', []) or []
+        # Also add form-based targets (deduplicated by method, action, params)
+        raw_forms = crawl_data.get('forms', []) or []
+        seen_form_keys = set()
+        forms = []
+        for frm in raw_forms:
+            fkey = (
+                str(frm.get('method', 'GET')).upper(),
+                frm.get('action', ''),
+                tuple(sorted(set(frm.get('all_param_names', [])))),
+            )
+            if fkey not in seen_form_keys:
+                seen_form_keys.add(fkey)
+                forms.append(frm)
         if forms:
-            ok(f"Using {len(forms)} forms from crawler")
+            raw_note = f" (deduplicated from {len(raw_forms)})" if len(raw_forms) > len(forms) else ""
+            ok(f"Using {len(forms)} unique form(s) from crawler{raw_note}")
 
         # Also test JS-discovered endpoints
         js_endpoints = crawl_data.get('js_endpoints', [])
@@ -1078,58 +1091,68 @@ def _active_vuln_scan_impl(
     if not test_targets and not forms:
         test_targets = [{'url': base, 'params': FALLBACK_PARAMS[:6]}]
     test_targets = test_targets[:30]
-    info(f"Testing       : {len(test_targets)} endpoint(s)")
+    scope_items = [("Endpoints", f"{BR}{W}{len(test_targets)}{RS}")]
     if forms:
-        info(f"Form testing   : {len(forms)} form(s) over {'/'.join(sorted({f.get('method', 'GET') for f in forms}))}")
+        methods = '/'.join(sorted({f.get('method', 'GET') for f in forms}))
+        scope_items.append(("Forms", f"{BR}{W}{min(len(forms), 15)}{RS} {DM}({methods}){RS}"))
+    kv_card("ACTIVE SCAN SCOPE", scope_items, accent=M, compact_pairs=True)
+    print()
 
     test_suite = [
-        ('XSS (Reflected)',        _test_xss),
-        ('SQL Injection',          _test_sqli),
-        ('Open Redirect',          _test_open_redirect),
-        ('SSRF',                   _test_ssrf),
-        ('Path Traversal / LFI',   _test_path_traversal),
-        ('Command Injection',       _test_cmdi),
-        ('SSTI',                    _test_ssti),
-        ('IDOR Hint',              _test_idor_hint),
+        ('XSS',            _test_xss),
+        ('SQLi',           _test_sqli),
+        ('Open Redirect',  _test_open_redirect),
+        ('SSRF',           _test_ssrf),
+        ('Path Traversal', _test_path_traversal),
+        ('Cmd Injection',  _test_cmdi),
+        ('SSTI',           _test_ssti),
+        ('IDOR',           _test_idor_hint),
     ]
 
     all_findings = []
     total_tests = len(test_suite) * len(test_targets)
     done = 0
 
-    for target_info in test_targets:
-        url = target_info['url']
-        params = target_info['params']
+    if total_tests > 0:
+        with LiveProgress(total=total_tests, label="endpoint checks") as prog:
+            for target_info in test_targets:
+                url = target_info['url']
+                params = target_info['params']
+                short_path = urllib.parse.urlparse(url).path or '/'
 
-        for name, fn in test_suite:
-            done += 1
-            progress_bar(done, total_tests, f'{name} on {url[-30:]}')
-            try:
-                hits = fn(url, params, cookies=cookies)
-                all_findings.extend(hits)
-            except Exception:
-                budget = _ACTIVE_SCAN_BUDGET.get()
-                if budget:
-                    budget.record_failure()
-                pass
+                for name, fn in test_suite:
+                    done += 1
+                    prog.update(current=done, total=total_tests, label=f"{name} {short_path}")
+                    try:
+                        hits = fn(url, params, cookies=cookies)
+                        all_findings.extend(hits)
+                    except Exception:
+                        budget = _ACTIVE_SCAN_BUDGET.get()
+                        if budget:
+                            budget.record_failure()
 
-    # Test forms (POST-based)
-    if forms:
-        for i, form in enumerate(forms[:15]):
-            if not _same_origin(form.get('action', ''), base):
-                continue
-            progress_bar(i + 1, min(len(forms), 15), 'form testing')
-            try:
-                all_findings.extend(_test_xss_form(form, cookies=cookies))
-                all_findings.extend(_test_sqli_form(form, cookies=cookies))
-            except Exception:
-                budget = _ACTIVE_SCAN_BUDGET.get()
-                if budget:
-                    budget.record_failure()
-                pass
+            prog.finish(f"Completed {done} endpoint check(s) in {C}{prog.elapsed:.1f}s{RS}")
 
-    print('\n')
-    divider()
+    # Test forms (POST/GET)
+    same_origin_forms = [
+        f for f in forms[:15]
+        if _same_origin(f.get('action', ''), base)
+    ]
+    if same_origin_forms:
+        with LiveProgress(total=len(same_origin_forms), label="form testing") as prog:
+            for i, form in enumerate(same_origin_forms, 1):
+                action_path = urllib.parse.urlparse(form.get('action', '')).path or '/'
+                prog.update(current=i, total=len(same_origin_forms), label=f"form {action_path}")
+                try:
+                    all_findings.extend(_test_xss_form(form, cookies=cookies))
+                    all_findings.extend(_test_sqli_form(form, cookies=cookies))
+                except Exception:
+                    budget = _ACTIVE_SCAN_BUDGET.get()
+                    if budget:
+                        budget.record_failure()
+            prog.finish(f"Tested {len(same_origin_forms)} unique form(s) in {C}{prog.elapsed:.1f}s{RS}")
+
+    print()
 
     if not all_findings:
         ok("No active vulnerabilities detected in this scan round.")
@@ -1148,22 +1171,40 @@ def _active_vuln_scan_impl(
                 unique_findings.append(f)
         all_findings = unique_findings
 
-        for f in all_findings:
-            sev = f.get('severity', 'INFO')
-            col = R if sev == 'CRITICAL' else (Y if sev in ('HIGH', 'MEDIUM') else C)
-            print(f"  {BR}{col}[{sev}]{RS}  {BR}{W}{f['type']}{RS}")
-            print(f"         {DM}Confidence:{RS} {f['confidence']}")
-            print(f"         {DM}Param   :{RS} {f.get('param', 'N/A')}")
-            print(f"         {DM}Payload :{RS} {f.get('payload', 'N/A')[:60]}")
-            if f.get('evidence'):
-                print(f"         {DM}Evidence:{RS} {f['evidence'][:80]}")
-            print(f"         {DM}URL     :{RS} {f.get('url', base)[:80]}")
-            if f.get('method'):
-                print(f"         {DM}Method  :{RS} {f['method']}")
-            print()
-
         crits = [f for f in all_findings if f.get('severity') == 'CRITICAL']
         highs = [f for f in all_findings if f.get('severity') == 'HIGH']
+        meds  = [f for f in all_findings if f.get('severity') == 'MEDIUM']
+        lows  = [f for f in all_findings if f.get('severity') not in ('CRITICAL', 'HIGH', 'MEDIUM')]
+        confirmed_cnt = sum(1 for f in all_findings if f.get('confidence') == 'confirmed')
+
+        summary_items = [
+            ("Total",     f"{BR}{W}{len(all_findings)}{RS}"),
+            ("Confirmed", f"{BR}{G}{confirmed_cnt}{RS}"),
+            ("Critical",  f"{BR}{R}{len(crits)}{RS}" if crits else f"{DM}0{RS}"),
+            ("High",      f"{BR}{R}{len(highs)}{RS}" if highs else f"{DM}0{RS}"),
+        ]
+        if meds or lows:
+            summary_items.append(("Medium", f"{BR}{Y}{len(meds)}{RS}" if meds else f"{DM}0{RS}"))
+            summary_items.append(("Low/Info", f"{C}{len(lows)}{RS}" if lows else f"{DM}0{RS}"))
+        kv_card("ACTIVE VULNERABILITY SUMMARY", summary_items, accent=R if (crits or highs) else Y, compact_pairs=True)
+
+        sub_header("Findings", f"{len(all_findings)} unique")
+        print()
+        for f in all_findings:
+            method_part = f" ({f['method']})" if f.get('method') else ""
+            fields = [
+                ("Param",   f"{f.get('param', 'N/A')}{method_part}"),
+                ("URL",     f.get('url', base)),
+                ("Payload", f.get('payload', 'N/A')),
+                ("Proof",   f.get('evidence', '')),
+            ]
+            finding_card(
+                severity=f.get('severity', 'INFO'),
+                title=f.get('type', 'Finding'),
+                fields=fields,
+                confidence=f.get('confidence', ''),
+            )
+
         if crits:
             critical(f"{len(crits)} CRITICAL vulnerability(ies) confirmed! Immediate remediation required.")
         if highs:

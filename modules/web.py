@@ -1048,54 +1048,65 @@ def detect_cves_enhanced(versions: dict) -> list:
 
 # ── Report Generation ──────────────────────────────────────────────────────────
 def generate_scan_report(target: str, findings: dict) -> tuple:
-    """Generate comprehensive JSON and TXT reports of scan findings"""
+    """Generate comprehensive JSON, structured TXT, and dark-mode HTML reports."""
+    from modules.report_builder import extract_report_metrics, render_html_report, render_txt_report
+    from modules.ui import kv_card
+
     section("REPORT GENERATION")
-    
+
     # Create reports folder if it doesn't exist
     report_dir = "reports"
     if not os.path.exists(report_dir):
         os.makedirs(report_dir)
         info(f"Created report directory: {BR}{C}{report_dir}{RS}")
-    
+
+    metrics = extract_report_metrics(findings or {})
+    counts = metrics['counts']
+
     report = {
         "target": target,
         "scan_date": datetime.now().isoformat(),
         "findings": findings,
         "summary": {
-            "total_findings": sum(len(v) if isinstance(v, list) else 1 for v in findings.values() if v),
-            "critical_issues": 0,
-            "high_priority": 0
-        }
+            "total_findings": metrics['total_findings'] or sum(
+                len(v) if isinstance(v, list) else 1 for v in (findings or {}).values() if v
+            ),
+            "critical_issues": counts['CRITICAL'] + len((findings or {}).get('exposed_paths', []) or []) + (1 if (findings or {}).get('phpinfo_found') else 0),
+            "high_priority": counts['HIGH'] + len((findings or {}).get('cves', []) or []),
+            "risk_level": metrics['risk_level'],
+        },
     }
-    
-    # Count critical issues
-    if findings.get('exposed_paths'):
-        report['summary']['critical_issues'] += len(findings['exposed_paths'])
-    if findings.get('phpinfo_found'):
-        report['summary']['critical_issues'] += 1
-    if findings.get('cves'):
-        report['summary']['high_priority'] += len(findings['cves'])
-    
+
     timestamp = int(time.time())
     hostname = urlparse(target).hostname or 'unknown'
-    
-    # JSON Report
+
     json_filename = os.path.join(report_dir, f"scan_report_{hostname}_{timestamp}.json")
-    # TXT Report
-    txt_filename = os.path.join(report_dir, f"scan_report_{hostname}_{timestamp}.txt")
-    
+    txt_filename  = os.path.join(report_dir, f"scan_report_{hostname}_{timestamp}.txt")
+    html_filename = os.path.join(report_dir, f"scan_report_{hostname}_{timestamp}.html")
+
     try:
-        # Save JSON Report
-        with open(json_filename, 'w') as f:
-            json.dump(report, f, indent=4)
-        ok(f"JSON Report  : {BR}{G}{json_filename}{RS}")
-        
-        # Generate and save TXT Report
+        with open(json_filename, 'w', encoding='utf-8') as f:
+            json.dump(report, f, indent=2)
+
         txt_content = _generate_txt_report(target, report, findings)
         with open(txt_filename, 'w', encoding='utf-8') as f:
             f.write(txt_content)
-        ok(f"TXT Report   : {BR}{G}{txt_filename}{RS}")
-        
+
+        html_content = render_html_report(
+            target=target,
+            results=findings or {},
+            timestamp=report['scan_date'],
+            title="CSCAN Web Security Scan Report",
+        )
+        with open(html_filename, 'w', encoding='utf-8') as f:
+            f.write(html_content)
+
+        kv_card("REPORTS GENERATED", [
+            ("HTML", f"{BR}{G}{html_filename}{RS}"),
+            ("TXT",  f"{BR}{C}{txt_filename}{RS}"),
+            ("JSON", f"{DM}{json_filename}{RS}"),
+        ], right_tag=metrics['risk_level'], accent=G)
+
         return (json_filename, txt_filename)
     except Exception as e:
         alert(f"Report generation failed: {e}")
@@ -1103,58 +1114,11 @@ def generate_scan_report(target: str, findings: dict) -> tuple:
 
 
 def _generate_txt_report(target: str, report: dict, findings: dict) -> str:
-    """Generate formatted text report"""
-    content = []
-    content.append("=" * 80)
-    content.append("                     WEB SECURITY SCAN REPORT".center(80))
-    content.append("=" * 80)
-    content.append("")
-    
-    # Header Info
-    content.append("SCAN INFORMATION")
-    content.append("-" * 80)
-    content.append(f"Target URL       : {target}")
-    content.append(f"Scan Date        : {report['scan_date']}")
-    content.append(f"Report Generated : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    content.append("")
-    
-    # Summary
-    content.append("SUMMARY")
-    content.append("-" * 80)
-    content.append(f"Total Findings   : {report['summary']['total_findings']}")
-    content.append(f"Critical Issues  : {report['summary']['critical_issues']}")
-    content.append(f"High Priority    : {report['summary']['high_priority']}")
-    content.append("")
-    
-    # Detailed Findings
-    if findings:
-        content.append("DETAILED FINDINGS")
-        content.append("-" * 80)
-        
-        for category, items in findings.items():
-            if items:
-                content.append(f"\n{category.upper().replace('_', ' ')}")
-                content.append("~" * 40)
-                
-                if isinstance(items, list):
-                    if isinstance(items[0], dict):
-                        # For list of dicts (CVEs, endpoints, etc.)
-                        for i, item in enumerate(items, 1):
-                            content.append(f"  [{i}] {item}")
-                    else:
-                        # For simple list (strings, tuples)
-                        for i, item in enumerate(items, 1):
-                            content.append(f"  [{i}] {item}")
-                elif isinstance(items, dict):
-                    # For dict findings
-                    for key, value in items.items():
-                        content.append(f"  • {key}: {value}")
-        
-        content.append("")
-    
-    # Footer
-    content.append("=" * 80)
-    content.append("END OF REPORT".center(80))
-    content.append("=" * 80)
-    
-    return "\n".join(content)
+    """Generate clean structured text report."""
+    from modules.report_builder import render_txt_report
+    return render_txt_report(
+        target=target,
+        results=findings or {},
+        timestamp=report.get('scan_date'),
+        title="CSCAN WEB SECURITY SCAN REPORT",
+    )

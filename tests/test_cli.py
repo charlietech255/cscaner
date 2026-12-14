@@ -535,5 +535,103 @@ class CrawlerFingerprintTests(unittest.TestCase):
         self.assertIsNotNone(resp)
 
 
+class ResponsiveUiAndReportTests(unittest.TestCase):
+    def test_progress_line_clamps_to_narrow_termux_width(self):
+        from modules.ui import _format_progress_line, vis_len
+
+        with patch("modules.ui.shutil.get_terminal_size", return_value=os.terminal_size((46, 24))):
+            for cur, tot, lbl in [
+                (1, 100, "d1 /very/long/path/to/some/endpoint/page.php"),
+                (68, 100, "SQLi /search.php?q=1&sort=asc&page=2"),
+                (100, 100, "crawling complete"),
+                (5, 0, "indeterminate radar sweep"),
+            ]:
+                line = _format_progress_line(cur, tot, lbl, frame=cur, elapsed=12.3)
+                self.assertNotIn("\n", line)
+                self.assertLessEqual(vis_len(line), 45, f"Line overflowed 45 cols: {line!r}")
+
+    def test_live_progress_updates_and_exits_cleanly(self):
+        from modules.ui import LiveProgress
+
+        with LiveProgress(total=10, label="checking") as prog:
+            prog.update(current=5, label="halfway")
+            prog.update(current=10, label="done")
+            prog.finish("Completed 10 checks")
+        self.assertIsNone(prog._thread)
+
+    def test_responsive_banner_menu_and_table_fit_mobile_width(self):
+        import io
+        from contextlib import redirect_stdout
+        from modules.ui import _build_banner, _build_menu, kv_card, print_table, section, vis_len
+
+        with patch("modules.ui.shutil.get_terminal_size", return_value=os.terminal_size((46, 24))):
+            for rendered in (_build_banner(), _build_menu()):
+                for line in rendered.splitlines():
+                    self.assertLessEqual(vis_len(line), 46, f"Overflow at 46 cols: {line!r}")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                section("WEB CRAWLER & ATTACK SURFACE DISCOVERY")
+                kv_card("ATTACK SURFACE", [("Pages", "95"), ("Unique Forms", "5 (392×)")], compact_pairs=True)
+                print_table(
+                    ["Subdomain", "IP", "Status", "Source"],
+                    [["very-long-subdomain-name.example.com", "203.0.113.42", "OPEN", "crt.sh + bruteforce"]],
+                )
+            for line in buf.getvalue().splitlines():
+                self.assertLessEqual(vis_len(line), 46, f"Component overflowed 46 cols: {line!r}")
+
+    def test_crawler_deduplicates_identical_forms_with_counts(self):
+        crawler = crawler_mod.WebCrawler("https://example.com", max_depth=1, max_pages=10)
+        crawler.forms = [
+            {"method": "GET", "action": "https://example.com/search.php", "all_param_names": ["q"]},
+            {"method": "GET", "action": "https://example.com/search.php", "all_param_names": ["q"]},
+            {"method": "POST", "action": "https://example.com/login.php", "all_param_names": ["username", "password"]},
+            {"method": "GET", "action": "https://example.com/search.php", "all_param_names": ["q"]},
+        ]
+        deduped = crawler._deduplicated_forms()
+        self.assertEqual(len(deduped), 2)
+        self.assertEqual(deduped[0]["action"], "https://example.com/search.php")
+        self.assertEqual(deduped[0]["count"], 3)
+        self.assertEqual(deduped[1]["action"], "https://example.com/login.php")
+        self.assertEqual(deduped[1]["count"], 1)
+
+    def test_report_builder_renders_clean_txt_and_xss_safe_html(self):
+        from modules.report_builder import extract_report_metrics, render_html_report, render_txt_report
+
+        sample = {
+            "active_vuln": {
+                "findings": [
+                    {
+                        "type": "Reflected XSS",
+                        "severity": "HIGH",
+                        "confidence": "confirmed",
+                        "param": "q",
+                        "method": "GET",
+                        "url": "https://example.com/search.php",
+                        "payload": "<script>alert(1)</script>",
+                        "evidence": "Unescaped payload reflected in HTML body",
+                    }
+                ],
+                "total": 1,
+            },
+            "crawl": {"pages_crawled": 42, "forms": []},
+        }
+        metrics = extract_report_metrics(sample)
+        self.assertEqual(metrics["risk_level"], "HIGH")
+        self.assertEqual(metrics["counts"]["HIGH"], 1)
+        self.assertEqual(metrics["pages_crawled"], 42)
+
+        txt = render_txt_report("https://example.com", sample, ip="93.184.216.34")
+        self.assertIn("HIGHLIGHTED FINDINGS (1)", txt)
+        self.assertIn("Reflected XSS", txt)
+        self.assertNotIn("{'type':", txt)
+
+        html = render_html_report("https://example.com", sample, ip="93.184.216.34")
+        self.assertIn("<!DOCTYPE html>", html)
+        self.assertIn("Reflected XSS", html)
+        self.assertNotIn("<script>alert(1)</script>", html)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+
+
 if __name__ == "__main__":
     unittest.main()

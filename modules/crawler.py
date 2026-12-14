@@ -22,8 +22,9 @@ requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 from modules.stealth import StealthSession
 from modules.ui import (
-    section, ok, warn, alert, info, critical, bold, divider,
-    progress_bar, G, R, Y, C, M, W, BR, DM, RS
+    section, sub_header, ok, warn, alert, info, critical, bold, divider,
+    kv_card, pill_grid, LiveProgress, progress_bar, progress_done,
+    truncate_plain, term_width, G, R, Y, C, M, W, BR, DM, RS
 )
 
 _stealth_session = None
@@ -543,16 +544,23 @@ class WebCrawler:
         """
         Run the full crawl. Returns a structured result dict.
         """
-        section("WEB CRAWLER & ATTACK SURFACE DISCOVERY")
-        info(f"Target        : {BR}{W}{self.base_url}{RS}")
-        info(f"Max Depth     : {BR}{W}{self.max_depth}{RS}")
-        info(f"Max Pages     : {BR}{W}{self.max_pages}{RS}")
-        if self.cookies:
-            ok(f"Auth cookies  : {len(self.cookies)} cookie(s) loaded")
-        if self.auth_header:
-            ok("Auth header   : Configured")
+        section("WEB CRAWLER", subtitle="Attack Surface Discovery")
+
+        scope_items = [
+            ("Target", f"{BR}{W}{self.base_url}{RS}"),
+            ("Scope", f"{W}depth {self.max_depth}  {DM}·{RS}  {W}max {self.max_pages} pages{RS}"),
+            ("Client", f"{C}{_impersonation_name()}{RS}"),
+        ]
+        if self.cookies or self.auth_header:
+            auth_parts = []
+            if self.cookies:
+                auth_parts.append(f"{len(self.cookies)} cookie(s)")
+            if self.auth_header:
+                auth_parts.append("auth header")
+            scope_items.append(("Auth", f"{G}{', '.join(auth_parts)}{RS}"))
         if self.disallowed:
-            info(f"robots.txt    : {len(self.disallowed)} disallowed path(s) found")
+            scope_items.append(("robots.txt", f"{Y}{len(self.disallowed)} disallowed path(s){RS}"))
+        kv_card("CRAWL CONFIG", scope_items, accent=C)
         print()
 
         # Detect catch-all routing
@@ -561,7 +569,6 @@ class WebCrawler:
             warn("Catch-all routing detected — duplicate content will be filtered.")
 
         # Verify the target is reachable before burning time on the BFS crawl
-        info(f"Browser fingerprint : {_impersonation_name()}")
         seed_headers = {'Authorization': self.auth_header} if self.auth_header else None
         seed = _get(self.base_url, cookies=self.cookies, headers=seed_headers)
         if seed is None:
@@ -573,91 +580,167 @@ class WebCrawler:
             warn(f"Target seed URL returned HTTP {seed.status_code}."
                  " The page may exist but block automated clients.")
 
-        # BFS crawl
+        # BFS crawl with deduplicated queue and smooth single-line LiveProgress
         queue = deque([(self.base_url, 0)])
-        crawled = 0
+        queued = {self._normalize_url(self.base_url)}
 
-        while queue and len(self.visited) < self.max_pages:
-            url, depth = queue.popleft()
-            crawled += 1
-            progress_bar(crawled, self.max_pages, f'crawling (depth {depth})')
+        with LiveProgress(total=self.max_pages, label="starting crawl") as prog:
+            while queue and len(self.visited) < self.max_pages:
+                url, depth = queue.popleft()
+                norm = self._normalize_url(url)
+                if norm in self.visited:
+                    continue
 
-            new_urls = self._crawl_page(url, depth)
-            for new_url, new_depth in new_urls:
-                queue.append((new_url, new_depth))
+                path_hint = urlparse(url).path or '/'
+                prog.update(
+                    current=min(len(self.visited) + 1, self.max_pages),
+                    total=self.max_pages,
+                    label=f"d{depth} {path_hint}",
+                )
 
-        # Also probe JS-discovered endpoints
-        info(f"\nProbing {len(self.js_endpoints)} JS-discovered endpoints...")
-        for ep_url in list(self.js_endpoints)[:50]:
-            if self._normalize_url(ep_url) not in self.visited:
-                self._crawl_page(ep_url, self.max_depth)
+                new_urls = self._crawl_page(url, depth)
+                for new_url, new_depth in new_urls:
+                    norm_new = self._normalize_url(new_url)
+                    if norm_new not in self.visited and norm_new not in queued:
+                        queued.add(norm_new)
+                        queue.append((new_url, new_depth))
 
-        # Also probe robots.txt disallowed paths
-        for path in self.disallowed:
-            full = f'{self.base_url}{path}'
-            if self._normalize_url(full) not in self.visited:
-                self._crawl_page(full, self.max_depth)
+            prog.update(current=len(self.visited), total=max(len(self.visited), 1))
+            prog.finish(f"Crawled {BR}{W}{len(self.pages)}{RS} page(s) in {C}{prog.elapsed:.1f}s{RS}")
 
-        print('\n')
+        # Probe JS-discovered endpoints only if any exist
+        js_to_probe = [
+            ep for ep in list(self.js_endpoints)[:50]
+            if self._normalize_url(ep) not in self.visited
+        ]
+        if js_to_probe:
+            with LiveProgress(total=len(js_to_probe), label="JS endpoints") as prog:
+                for idx, ep_url in enumerate(js_to_probe, 1):
+                    prog.update(current=idx, label=f"JS {urlparse(ep_url).path or '/'}")
+                    self._crawl_page(ep_url, self.max_depth)
+                prog.finish(f"Probed {len(js_to_probe)} JS-discovered endpoint(s)")
+
+        # Probe unvisited robots.txt disallowed paths
+        disallowed_to_probe = [
+            f'{self.base_url}{path}' for path in self.disallowed
+            if self._normalize_url(f'{self.base_url}{path}') not in self.visited
+        ]
+        if disallowed_to_probe:
+            with LiveProgress(total=len(disallowed_to_probe), label="robots.txt paths") as prog:
+                for idx, full in enumerate(disallowed_to_probe, 1):
+                    prog.update(current=idx, label=f"robots {urlparse(full).path or '/'}")
+                    self._crawl_page(full, self.max_depth)
+                prog.finish(f"Checked {len(disallowed_to_probe)} robots.txt disallowed path(s)")
+
+        print()
         self._print_summary()
 
         return self._build_result()
 
-    def _print_summary(self):
-        divider()
-        ok(f"Pages crawled : {len(self.pages)}")
-        ok(f"Forms found   : {len(self.forms)}")
-        ok(f"Parameters    : {len(self.parameters)}")
-        ok(f"JS endpoints  : {len(self.js_endpoints)}")
+    def _deduplicated_forms(self) -> list:
+        """Group identical (method, action, params) forms and count occurrences."""
+        grouped = {}
+        order = []
+        for f in self.forms:
+            method = str(f.get('method', 'GET')).upper()
+            action = f.get('action', '')
+            params = tuple(sorted(set(f.get('all_param_names', []))))
+            key = (method, action, params)
+            if key not in grouped:
+                grouped[key] = {'form': f, 'method': method, 'action': action, 'params': list(params), 'count': 0}
+                order.append(key)
+            grouped[key]['count'] += 1
+        return [grouped[k] for k in order]
 
-        if self.forms:
-            print(f"\n  {BR}{M}  Discovered Forms:{RS}")
-            for f in self.forms[:15]:
-                params = ', '.join(f.get('all_param_names', [])[:6])
-                print(f"  {BR}{Y}[{f['method']}]{RS} {W}{f['action'][:60]}{RS}")
-                print(f"       {DM}params: {params}{RS}")
+    def _print_summary(self):
+        unique_forms = self._deduplicated_forms()
+        filtered_emails = {e for e in self.emails if 'example.com' not in e}
+
+        forms_val = (
+            f"{BR}{W}{len(unique_forms)}{RS} {DM}({len(self.forms)}×){RS}"
+            if len(self.forms) > len(unique_forms)
+            else f"{BR}{W}{len(unique_forms)}{RS}"
+        )
+        summary_items = [
+            ("Pages",        f"{BR}{G}{len(self.pages)}{RS}"),
+            ("Forms",        forms_val),
+            ("Parameters",   f"{BR}{C}{len(self.parameters)}{RS}"),
+            ("JS Endpoints", f"{BR}{W}{len(self.js_endpoints)}{RS}"),
+        ]
+        if self.disallowed:
+            summary_items.append(("Disallowed", f"{BR}{Y}{len(self.disallowed)}{RS}"))
+        if filtered_emails:
+            summary_items.append(("Emails", f"{BR}{G}{len(filtered_emails)}{RS}"))
+
+        kv_card("ATTACK SURFACE SUMMARY", summary_items, accent=G, compact_pairs=True)
+
+        if unique_forms:
+            sub_header("Discovered Forms", f"{len(unique_forms)} unique")
+            w = term_width()
+            path_budget = max(16, min(32, w - 22))
+            for entry in unique_forms[:15]:
+                method = entry['method']
+                m_col = Y if method == 'POST' else C
+                parsed = urlparse(entry['action'])
+                display_path = parsed.path or entry['action']
+                if parsed.query:
+                    display_path = f"{display_path}?{parsed.query}"
+                display_path = truncate_plain(display_path, path_budget)
+                cnt_badge = f" {DM}×{entry['count']}{RS}" if entry['count'] > 1 else ""
+                params_str = ', '.join(entry['params'][:6])
+                if len(entry['params']) > 6:
+                    params_str += f" +{len(entry['params']) - 6}"
+                print(f"  {BR}{m_col}{method:<4}{RS} {W}{display_path}{RS}{cnt_badge}")
+                if params_str:
+                    print(f"       {DM}params: {truncate_plain(params_str, max(18, w - 16))}{RS}")
+            if len(unique_forms) > 15:
+                print(f"  {DM}… +{len(unique_forms) - 15} more unique form(s){RS}")
 
         if self.parameters:
-            print(f"\n  {BR}{M}  Unique Parameters ({len(self.parameters)}):{RS}")
-            for name in sorted(self.parameters.keys())[:30]:
-                pages = self.parameters[name]
-                print(f"  {G}•{RS} {W}{name}{RS}  {DM}(on {len(pages)} page(s)){RS}")
+            sub_header("Parameters", f"{len(self.parameters)} unique")
+            ranked = sorted(
+                ((name, len(pages)) for name, pages in self.parameters.items()),
+                key=lambda item: (-item[1], item[0]),
+            )
+            pill_grid(ranked, max_items=24)
 
         if self.js_endpoints:
-            print(f"\n  {BR}{M}  JS-Discovered Endpoints ({len(self.js_endpoints)}):{RS}")
-            for ep in sorted(self.js_endpoints)[:15]:
-                print(f"  {C}•{RS} {W}{ep}{RS}")
+            sub_header("JS-Discovered Endpoints", str(len(self.js_endpoints)))
+            w = term_width()
+            for ep in sorted(self.js_endpoints)[:12]:
+                ep_path = urlparse(ep).path or ep
+                print(f"  {C}▸{RS} {W}{truncate_plain(ep_path, max(20, w - 6))}{RS}")
+            if len(self.js_endpoints) > 12:
+                print(f"  {DM}… +{len(self.js_endpoints) - 12} more endpoint(s){RS}")
 
         if self.js_secrets:
-            print(f"\n  {BR}{R}  Potential Secrets in JS ({len(self.js_secrets)}):{RS}")
-            for s in self.js_secrets[:10]:
-                print(f"  {R}◆{RS} {W}{s['value'][:40]}...{RS}")
+            sub_header("Potential Secrets in JS", str(len(self.js_secrets)))
+            for s in self.js_secrets[:8]:
+                val = str(s.get('value', ''))
+                print(f"  {BR}{R}◆{RS} {W}{truncate_plain(val, 36)}{RS}")
 
         if self.disallowed:
-            print(f"\n  {BR}{M}  robots.txt Disallowed ({len(self.disallowed)}):{RS}")
-            for path in sorted(self.disallowed)[:10]:
-                print(f"  {Y}•{RS} {W}{path}{RS}")
+            sub_header("robots.txt Disallowed", str(len(self.disallowed)))
+            pill_grid(sorted(self.disallowed), max_items=15)
 
         if self.technologies:
-            print(f"\n  {BR}{M}  Technologies:{RS}")
-            for tech in sorted(self.technologies):
-                print(f"  {C}•{RS} {W}{tech}{RS}")
+            sub_header("Technologies", str(len(self.technologies)))
+            pill_grid(sorted(self.technologies), max_items=12)
 
-        if self.emails:
-            filtered = {e for e in self.emails if 'example.com' not in e}
-            if filtered:
-                print(f"\n  {BR}{M}  Emails Found ({len(filtered)}):{RS}")
-                for email in sorted(filtered)[:10]:
-                    print(f"  {G}•{RS} {W}{email}{RS}")
+        if filtered_emails:
+            sub_header("Emails Found", str(len(filtered_emails)))
+            for email in sorted(filtered_emails)[:10]:
+                print(f"  {G}▸{RS} {W}{email}{RS}")
 
         if self.comments:
-            interesting = [c for c in self.comments if any(w in c.lower() for w in
+            interesting = [c for c in self.comments if any(w_tok in c.lower() for w_tok in
                           ('todo', 'fixme', 'hack', 'bug', 'password', 'secret',
                            'admin', 'debug', 'test', 'key', 'token', 'api'))]
             if interesting:
-                print(f"\n  {BR}{Y}  Interesting HTML Comments ({len(interesting)}):{RS}")
+                sub_header("Interesting HTML Comments", str(len(interesting)))
+                w = term_width()
                 for c in interesting[:5]:
-                    print(f"  {Y}!{RS} {DM}{c[:80]}{RS}")
+                    print(f"  {Y}!{RS} {DM}{truncate_plain(c.strip(), max(22, w - 6))}{RS}")
 
     def _build_result(self) -> dict:
         return {
