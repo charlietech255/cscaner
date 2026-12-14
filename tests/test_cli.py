@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from cscan import SUPPORTED_MODULES, build_parser
 from modules.ai_analyst import _build_findings_prompt, _ground_truth_summary
@@ -13,6 +14,7 @@ from modules.stealth import StealthSession
 from modules.ui import print_table, progress_bar
 from modules.utils import normalize_target
 import modules.crawler as crawler_mod
+import modules.active_vuln as active_vuln_mod
 from modules.crawler import (
     _BROWSER_HEADERS,
     _UA_CHROME,
@@ -25,6 +27,7 @@ class CliParserTests(unittest.TestCase):
     def test_supported_modules_include_core_workflows(self):
         self.assertIn("dns", SUPPORTED_MODULES)
         self.assertIn("web", SUPPORTED_MODULES)
+        self.assertIn("active", SUPPORTED_MODULES)
         self.assertIn("auto", SUPPORTED_MODULES)
 
     def test_build_parser_accepts_target_and_module(self):
@@ -37,6 +40,8 @@ class CliParserTests(unittest.TestCase):
             "--stealth",
             "--insecure",
             "--credential-testing",
+            "--active-max-requests",
+            "42",
         ])
 
         self.assertEqual(args.target, "https://example.com")
@@ -44,6 +49,7 @@ class CliParserTests(unittest.TestCase):
         self.assertTrue(args.stealth)
         self.assertTrue(args.insecure)
         self.assertTrue(args.credential_testing)
+        self.assertEqual(args.active_max_requests, 42)
 
     def test_credential_testing_is_disabled_by_default(self):
         args = build_parser().parse_args(["--target", "https://example.com"])
@@ -86,12 +92,82 @@ class CliParserTests(unittest.TestCase):
     def test_supported_modules_include_nuclei_template_scan(self):
         self.assertIn("nuclei", SUPPORTED_MODULES)
 
-    def test_direct_sqli_scan_accepts_url_or_form_payload(self):
+    def test_direct_sqli_scan_requires_authorization_before_requests(self):
         from modules.active_vuln import scan_sqli_target
 
         result = scan_sqli_target("https://example.com/search?q=test")
         self.assertIn("findings", result)
         self.assertIn("target", result)
+        self.assertEqual(result["status"], "authorization_required")
+
+    def test_active_vulnerability_scan_requires_authorization(self):
+        result = active_vuln_mod.active_vuln_scan("https://example.com")
+
+        self.assertEqual(result["status"], "authorization_required")
+        self.assertEqual(result["scan_status"], "not_started")
+
+    def test_active_scan_budget_caps_requests_and_disables_redirects(self):
+        with patch.object(active_vuln_mod.requests, "get") as request:
+            request.return_value = SimpleNamespace(status_code=200)
+
+            def send_two_requests():
+                active_vuln_mod._run_batch(
+                    lambda: active_vuln_mod._get(f"https://example.com/{index}")
+                    for index in range(5)
+                )
+                return {"findings": [{"type": "sample indicator"}]}
+
+            result = active_vuln_mod._run_with_budget(send_two_requests, max_requests=1)
+
+        self.assertEqual(request.call_count, 1)
+        self.assertFalse(request.call_args.kwargs["allow_redirects"])
+        self.assertEqual(result["scan_status"], "inconclusive")
+        self.assertEqual(result["request_stats"]["sent"], 1)
+        self.assertTrue(result["request_stats"]["limit_reached"])
+        self.assertEqual(result["findings"][0]["confidence"], "suspected")
+
+    def test_direct_sqli_form_cannot_escape_target_origin(self):
+        from modules.active_vuln import scan_sqli_target
+
+        result = scan_sqli_target(
+            "https://example.com",
+            form={"action": "https://outside.example/path", "all_param_names": ["q"]},
+            authorized=True,
+        )
+
+        self.assertEqual(result["status"], "out_of_scope")
+        self.assertEqual(result["findings"], [])
+
+    def test_open_redirect_is_confirmed_only_for_controlled_external_location(self):
+        target = "https://target.example/"
+
+        def fake_get(_url, params=None, **_kwargs):
+            if params:
+                return SimpleNamespace(
+                    status_code=302,
+                    headers={"Location": "https://evil.com/path"},
+                    url=target,
+                )
+            return SimpleNamespace(status_code=200, headers={}, url=target)
+
+        with patch.object(active_vuln_mod, "_get", side_effect=fake_get):
+            findings = active_vuln_mod._test_open_redirect(target, ["next"])
+
+        self.assertEqual(findings[0]["confidence"], "confirmed")
+        self.assertIn("baseline host was not available", findings[0]["evidence"])
+
+        def fake_lookalike_get(_url, params=None, **_kwargs):
+            location = "https://evil.com.attacker.invalid/path"
+            return SimpleNamespace(
+                status_code=302 if params else 200,
+                headers={"Location": location} if params else {},
+                url=target,
+            )
+
+        with patch.object(active_vuln_mod, "_get", side_effect=fake_lookalike_get):
+            findings = active_vuln_mod._test_open_redirect(target, ["next"])
+
+        self.assertEqual(findings, [])
 
     def test_requirements_include_camoufox_for_cloudflare_bypass(self):
         requirements_path = __file__.rsplit("/tests", 1)[0] + "/requirements.txt"
@@ -230,13 +306,49 @@ class CliParserTests(unittest.TestCase):
         self.assertIn("endpoints", result)
         self.assertTrue(any(item["path"] == "/api" for item in result["endpoints"]))
 
-    def test_auto_scan_pipeline_adds_api_and_sqli_steps(self):
+    def test_auto_scan_pipeline_gates_sqli_step_on_authorization(self):
         from cscan import _build_auto_scan_steps
 
         steps = _build_auto_scan_steps("https://example.com", 10, False, None, None, False)
         labels = [label for label, _, _ in steps]
         self.assertTrue(any("API Enumeration" in label for label in labels))
-        self.assertTrue(any("SQLi Smoke" in label for label in labels))
+        self.assertFalse(any("SQLi Smoke" in label for label in labels))
+
+        authorized_steps = _build_auto_scan_steps(
+            "https://example.com", 10, False, None, None, False,
+            active_testing_authorized=True,
+        )
+        authorized_labels = [label for label, _, _ in authorized_steps]
+        self.assertTrue(any("SQLi Smoke" in label for label in authorized_labels))
+
+    def test_active_scan_summary_avoids_overclaiming_results(self):
+        from cscan import _active_vuln_summary
+
+        level, message = _active_vuln_summary({
+            "total": 0,
+            "scan_status": "inconclusive",
+        })
+        self.assertEqual(level, "warn")
+        self.assertIn("inconclusive", message)
+
+        level, message = _active_vuln_summary({
+            "total": 1,
+            "scan_status": "partial",
+        })
+        self.assertEqual(level, "alert")
+        self.assertIn("candidate", message)
+        self.assertIn("0 confirmed, 1 candidate", message)
+
+        level, message = _active_vuln_summary({
+            "total": 2,
+            "findings": [
+                {"confidence": "confirmed"},
+                {"confidence": "suspected"},
+            ],
+            "scan_status": "complete",
+        })
+        self.assertEqual(level, "alert")
+        self.assertIn("1 confirmed, 1 candidate", message)
 
     def test_scan_api_contract_accepts_hosted_url_and_token(self):
         result = scan_api_contract(

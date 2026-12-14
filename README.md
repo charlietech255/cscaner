@@ -199,6 +199,25 @@ python3 cscan.py --target https://example.com --module api
 
 Use the more aggressive modules only when you have explicit authorization and a clear reason to test them.
 
+### Active vulnerability verification
+
+Active verification uses one authorization confirmation per run, not a prompt
+each time you select the module. Interactive mode uses its startup disclaimer;
+CLI `active` and `auto` runs confirm once at launch. Active checks stay on the
+selected target origin, do not follow redirects, and stop at the request or time
+limit. Form checks may submit data and change application state, so use a test
+account and a test environment where possible.
+
+```bash
+python3 cscan.py --target https://example.com --module active \
+  --active-max-requests 300
+```
+
+The request limit defaults to 300 per active scan and the time limit is three
+minutes. Results distinguish complete, partial, and inconclusive scans; a
+partial or inconclusive result is not evidence that the target is free of
+vulnerabilities.
+
 ### 6) If Cloudflare blocks the target, use the browser bypass workflow
 
 This is the expected sequence for Cloudflare-protected sites:

@@ -26,6 +26,7 @@ SUPPORTED_MODULES = {
     "dns": "DNS and host intelligence",
     "web": "Web vulnerability checks and header review",
     "crawl": "Crawler-based endpoint discovery",
+    "active": "Authorized active vulnerability verification",
     "ssl": "TLS and certificate inspection",
     "ports": "Common-port and full-port discovery",
     "nuclei": "Fast template-based vulnerability checks with Nuclei",
@@ -36,6 +37,25 @@ SUPPORTED_MODULES = {
 async def _run_sync(func, *args, **kwargs):
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
+
+
+def _load_wordlist(filename: str, *, skip_comments: bool = True) -> list[str]:
+    """Read a bundled wordlist from the local repository and return non-empty entries."""
+    path = os.path.join(os.path.dirname(__file__), 'wordlists', filename)
+    if not os.path.isfile(path):
+        return []
+
+    entries = []
+    with open(path, 'r', encoding='utf-8') as handle:
+        for line in handle:
+            item = line.strip()
+            if not item:
+                continue
+            if skip_comments and item.startswith('#'):
+                continue
+            entries.append(item)
+    return entries
+
 
 import json
 import time
@@ -142,6 +162,8 @@ SESSION = {
     'start_time':  None,
     'gemini_key':  None,   # Gemini API key (stored in-memory only)
     'credential_testing': False,
+    'active_testing_authorized': False,
+    'active_max_requests': 300,
     'interactive':       False,   # True only in menu-driven interactive mode
     'auth': {
         'cookies':     {},     # dict of cookie name→value for authenticated scanning
@@ -262,8 +284,7 @@ def _apply_stealth():
     web_set_insecure_ssl(insecure_ssl)
     exploit_set_insecure_ssl(insecure_ssl)
 
-    # FIX #6: push custom scan timeout to scanner module
-    set_scan_timeout(cfg.get('scan_timeout'))  # None clears override
+    set_scan_timeout(cfg.get('scan_timeout'))
 
     apienum_set_insecure_ssl(insecure_ssl)
     crawler_set_insecure_ssl(insecure_ssl)
@@ -349,11 +370,8 @@ async def handle_subdomain():
     t = get_target()
     if not t: return
     section(T("subdomain_title"))
-    wl = None
-    bundled = os.path.join(os.path.dirname(__file__), 'wordlists', 'subdomains.txt')
-    if os.path.isfile(bundled):
-        with open(bundled) as f:
-            wl = [line.strip() for line in f if line.strip()]
+    wl = _load_wordlist('subdomains.txt')
+    if wl:
         info(T("wordlist_loaded", n=len(wl)))
     timing = SESSION['stealth']['timing'] if SESSION['stealth']['enabled'] else 'normal'
     workers = TIMING_PROFILES.get(timing, {}).get('workers', 30)
@@ -367,11 +385,8 @@ async def handle_subdomain_finder():
     t = get_target()
     if not t: return
     _apply_stealth()
-    wl = None
-    bundled = os.path.join(os.path.dirname(__file__), 'wordlists', 'subdomains.txt')
-    if os.path.isfile(bundled):
-        with open(bundled) as f:
-            wl = [line.strip() for line in f if line.strip()]
+    wl = _load_wordlist('subdomains.txt')
+    if wl:
         info(f"Loaded {len(wl)} entries from subdomains.txt.")
     timing = SESSION['stealth']['timing'] if SESSION['stealth']['enabled'] else 'normal'
     workers = TIMING_PROFILES.get(timing, {}).get('workers', 30)
@@ -491,11 +506,8 @@ async def handle_dir_brute():
     if not t: return
     _apply_stealth()
     section(T("dir_brute_title"))
-    wl = None
-    bundled = os.path.join(os.path.dirname(__file__), 'wordlists', 'dir_bruteforce.txt')
-    if os.path.isfile(bundled):
-        with open(bundled) as f:
-            wl = [l.strip() for l in f if l.strip()]
+    wl = _load_wordlist('dir_bruteforce.txt')
+    if wl:
         info(T("wordlist_loaded", n=len(wl)))
     mutate = SESSION['stealth']['mutate_paths']
     timing = SESSION['stealth']['timing'] if SESSION['stealth']['enabled'] else 'normal'
@@ -570,6 +582,16 @@ async def handle_http_auth():
 async def handle_active_vuln():
     t = get_target()
     if not t: return
+    if not SESSION['active_testing_authorized']:
+        warn("Active testing was not authorized at launch; skipping.")
+        SESSION['results']['active_vuln'] = {
+            'target': t,
+            'findings': [],
+            'total': 0,
+            'status': 'authorization_required',
+            'scan_status': 'not_started',
+        }
+        return
     _apply_stealth()
     crawl_data = SESSION['results'].get('crawl', None)
     cookies = SESSION['auth'].get('cookies') or None
@@ -578,7 +600,9 @@ async def handle_active_vuln():
         await handle_crawl()
         crawl_data = SESSION['results'].get('crawl', None)
     res = await _run_sync(active_vuln_scan, t, SESSION['use_ssl'],
-                          crawl_data=crawl_data, cookies=cookies)
+                          crawl_data=crawl_data, cookies=cookies,
+                          authorized=SESSION['active_testing_authorized'],
+                          max_requests=SESSION['active_max_requests'])
     SESSION['results']['active_vuln'] = res
     pause()
 
@@ -749,11 +773,8 @@ async def handle_api_enum():
     _apply_stealth()
 
     # Auto-load the extended wordlist if available, otherwise use built-in defaults
-    wl = None
-    bundled = os.path.join(os.path.dirname(__file__), 'wordlists', 'api_paths.txt')
-    if os.path.isfile(bundled):
-        with open(bundled) as f:
-            wl = [line.strip() for line in f if line.strip() and not line.startswith('#')]
+    wl = _load_wordlist('api_paths.txt')
+    if wl:
         info(f"Loaded {len(wl)} paths from api_paths.txt.")
 
     timing = SESSION['stealth']['timing'] if SESSION['stealth']['enabled'] else 'normal'
@@ -945,7 +966,9 @@ def _build_auto_scan_steps(target: str, workers: int, use_ssl: bool,
                           cookies=None, auth_header=None,
                           wafs_found=None, mutate: bool = False,
                           timing: str = 'normal', try_nmap: bool = False,
-                          ssh_delay: float = 0.0):
+                          ssh_delay: float = 0.0,
+                          active_testing_authorized: bool = False,
+                          active_max_requests: int = 300):
     """Return an ordered list of auto-scan steps used by section 17."""
     wafs_found = wafs_found or []
     effective_mutate = mutate or bool(wafs_found)
@@ -958,9 +981,23 @@ def _build_auto_scan_steps(target: str, workers: int, use_ssl: bool,
         ("API Enumeration", _run_sync, (enumerate_mobile_api_endpoints, target, use_ssl, None, True, 6.0, False)),
         ("Web Crawl", _run_sync, (crawl_target, target, use_ssl, 3, 50, cookies, auth_header)),
         ("HTTP Header Audit", _run_sync, (http_header_audit, target, use_ssl)),
-        ("SQLi Smoke", _run_sync, (scan_sqli_target, target, None, cookies)),
         ("Web Vuln Scan", _run_sync, (web_vuln_scan, target, use_ssl, effective_mutate, workers)),
     ]
+    if active_testing_authorized:
+        steps.insert(8, (
+            "SQLi Smoke",
+            _run_sync,
+            (
+                functools.partial(
+                    scan_sqli_target,
+                    authorized=True,
+                    max_requests=active_max_requests,
+                ),
+                target,
+                None,
+                cookies,
+            ),
+        ))
 
     if 'paramiko' not in unavailable_optional:
         steps.append(("SSH Audit", _run_sync, (ssh_audit, target, 22, None, ssh_delay, SESSION['credential_testing'])))
@@ -1021,6 +1058,8 @@ async def handle_auto_scan():
 
     # ── WAF detection + auto-evasion BEFORE any scanning step ─────────────────
     print(f"\n  {BR}{M}[*]{RS}  {T('auto_starting')} {BR}{C}{t}{RS}\n")
+    if not SESSION['active_testing_authorized']:
+        warn("Active SQL injection checks are skipped; authorize active testing at launch to include them.")
     waf_info = await _run_sync(_auto_waf_evasion, t)
     wafs_found   = waf_info.get('wafs_found', [])
     cf_bypassed  = waf_info.get('cf_bypassed', False)
@@ -1059,6 +1098,8 @@ async def handle_auto_scan():
         timing=timing,
         try_nmap=try_nmap,
         ssh_delay=ssh_delay,
+        active_testing_authorized=SESSION['active_testing_authorized'],
+        active_max_requests=SESSION['active_max_requests'],
     )
 
     # ── If Cloudflare detected, add origin IP discovery step ───────────────────
@@ -1144,6 +1185,24 @@ def _find_result(results: dict, keyword: str):
     return None
 
 
+def _active_vuln_summary(result: dict) -> tuple[str, str]:
+    scan_status = result.get('scan_status', 'unknown')
+    total = result.get('total', 0)
+    findings = result.get('findings', [])
+    confirmed = sum(1 for finding in findings if finding.get('confidence') == 'confirmed')
+    candidates = max(total - confirmed, 0)
+    if scan_status == 'not_started':
+        return 'warn', "Active Vuln: Scan was not run."
+    if total:
+        return (
+            'alert',
+            f"Active Vuln: {confirmed} confirmed, {candidates} candidate finding(s); review the evidence.",
+        )
+    if scan_status == 'complete':
+        return 'ok', "Active Vuln: No indicators detected in the completed scan scope."
+    return 'warn', f"Active Vuln: No indicators reported; scan coverage is {scan_status}."
+
+
 def _print_auto_summary(target, results, elapsed, wafs_found=None, cf_bypassed=False):
     section(f"{T('auto_summary_title')} — {target}")
     print(f"\n  {DM}{T('auto_completed', s=f'{elapsed:.1f}')}  |  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}{RS}\n")
@@ -1192,11 +1251,13 @@ def _print_auto_summary(target, results, elapsed, wafs_found=None, cf_bypassed=F
     # Active Vuln
     avuln = _find_result(results, 'Active Vuln')
     if avuln and isinstance(avuln, dict):
-        total = avuln.get('total', 0)
-        if total > 0:
-            alert(f"Active Vuln: {total} vulnerability(ies) confirmed!")
+        level, message = _active_vuln_summary(avuln)
+        if level == 'alert':
+            alert(message)
+        elif level == 'warn':
+            warn(message)
         else:
-            ok("Active Vuln: No vulnerabilities found.")
+            ok(message)
 
     # Headers (dynamic label match)
     hdr = _find_result(results, 'Header Audit')
@@ -1526,7 +1587,6 @@ def handle_stealth_config():
     print(f"    {'Rotate UA':<20} : {cfg['rotate_ua']}")
     print(f"    {'Try nmap':<20} : {cfg['try_nmap']}")
     print(f"    {'Insecure SSL':<20} : {cfg.get('insecure_ssl', False)}")
-    # FIX #6: show custom timeout
     _t = cfg.get('scan_timeout')
     print(f"    {'Scan Timeout':<20} : {f'{_t}s' if _t else 'profile default'}")
     print()
@@ -1551,7 +1611,6 @@ def handle_stealth_config():
     else:
         cfg['timing'] = 'normal'
 
-    # FIX #6: custom port scan timeout override
     raw_to = input(f"  {BR}{W}Custom scan timeout in seconds (Enter = use profile default): {RS}").strip()
     try:
         cfg['scan_timeout'] = float(raw_to) if raw_to else None
@@ -1632,7 +1691,6 @@ def handle_cf_bypass_inject():
 
     SESSION['results']['cf_bypass'] = result
 
-    # FIX #9: Inject into session regardless of proxy — proxy is optional
     cfg = SESSION['stealth']
     if cfg.get('enabled'):
         sess = StealthSession(
@@ -1811,6 +1869,7 @@ async def interactive_mode():
     print(_build_disclaimer())
     if not prompt_yes(T("disclaimer_confirm")):
         sys.exit(0)
+    SESSION['active_testing_authorized'] = True
     SESSION['start_time'] = time.time()
     while True:
         cls()
@@ -1857,6 +1916,10 @@ def build_parser():
         "--credential-testing", action="store_true",
         help="Enable credential guessing only for targets you own or for which you have explicit written authorization",
     )
+    parser.add_argument(
+        "--active-max-requests", type=int, default=300,
+        help="Maximum HTTP requests per active scan (default: 300)",
+    )
     parser.add_argument("--list-modules", action="store_true", help="List supported non-interactive modules")
     return parser
 
@@ -1871,38 +1934,46 @@ async def main():
             print(f"  - {name}: {description}")
         return
 
-    if args.target:
-        try:
-            SESSION['target'] = normalize_target(args.target)
-        except ValueError as exc:
-            parser.error(str(exc))
-        SESSION['use_ssl'] = SESSION['target'].startswith('https://')
-        if args.stealth:
-            SESSION['stealth']['enabled'] = True
-        if args.insecure:
-            SESSION['stealth']['insecure_ssl'] = True
-        SESSION['credential_testing'] = args.credential_testing
+    if args.active_max_requests < 1:
+        parser.error("--active-max-requests must be greater than zero")
 
-        _apply_stealth()
-        mod = args.module or "auto"
-        if mod == "web":
-            await handle_web_vuln()
-        elif mod == "dns":
-            await handle_dns()
-        elif mod == "crawl":
-            await handle_crawl()
-        elif mod == "ssl":
-            await handle_ssl()
-        elif mod == "ports":
-            await handle_port_common()
-        elif mod == "nuclei":
-            await handle_nuclei_scan()
-        elif mod == "osint-origin":
-            await handle_origin_ip()
-        else:
-            await handle_auto_scan()
-    else:
+    if not args.target:
         await interactive_mode()
+        return
+
+    try:
+        SESSION['target'] = normalize_target(args.target)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    active_testing_requested = args.module in (None, "auto", "active")
+    if active_testing_requested:
+        warn("Active verification may submit data and change application state.")
+        info(f"Active-test scope: {SESSION['target']}")
+        SESSION['active_testing_authorized'] = prompt_yes(T("disclaimer_confirm"))
+
+    SESSION['use_ssl'] = SESSION['target'].startswith('https://')
+    if args.stealth:
+        SESSION['stealth']['enabled'] = True
+    if args.insecure:
+        SESSION['stealth']['insecure_ssl'] = True
+    SESSION['credential_testing'] = args.credential_testing
+    SESSION['active_max_requests'] = args.active_max_requests
+
+    _apply_stealth()
+
+    module_handlers = {
+        "web": handle_web_vuln,
+        "dns": handle_dns,
+        "crawl": handle_crawl,
+        "active": handle_active_vuln,
+        "ssl": handle_ssl,
+        "ports": handle_port_common,
+        "nuclei": handle_nuclei_scan,
+        "osint-origin": handle_origin_ip,
+    }
+    handler = module_handlers.get(args.module or "auto", handle_auto_scan)
+    await handler()
 
 if __name__ == '__main__':
     try:

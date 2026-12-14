@@ -12,9 +12,10 @@ v3: Now uses REAL forms and parameters discovered by the crawler,
 import os
 import re
 import time
-import random
+import contextvars
+import threading
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import requests
 from urllib3.exceptions import InsecureRequestWarning
@@ -32,6 +33,70 @@ _stealth_session = None
 _insecure_ssl    = False
 _auth_header     = None
 TIMEOUT          = 8
+DEFAULT_MAX_REQUESTS = 300
+MAX_SCAN_SECONDS = 180
+
+
+class _ScanBudget:
+    def __init__(self, max_requests: int, max_seconds: int = MAX_SCAN_SECONDS):
+        if max_requests < 1:
+            raise ValueError("max_requests must be greater than zero")
+        self.max_requests = max_requests
+        self.max_seconds = max_seconds
+        self.started_at = time.monotonic()
+        self.request_count = 0
+        self.request_failures = 0
+        self.exhausted = False
+        self._lock = threading.Lock()
+
+    def acquire(self) -> bool:
+        with self._lock:
+            if self.exhausted:
+                return False
+            if self.request_count >= self.max_requests or time.monotonic() - self.started_at >= self.max_seconds:
+                self.exhausted = True
+                return False
+            self.request_count += 1
+            return True
+
+    def record_failure(self):
+        with self._lock:
+            self.request_failures += 1
+
+
+_ACTIVE_SCAN_BUDGET: contextvars.ContextVar[_ScanBudget | None] = contextvars.ContextVar(
+    "active_scan_budget", default=None
+)
+
+
+def _run_with_budget(scan, max_requests: int) -> dict:
+    budget = _ScanBudget(max_requests)
+    token = _ACTIVE_SCAN_BUDGET.set(budget)
+    try:
+        result = scan()
+    finally:
+        _ACTIVE_SCAN_BUDGET.reset(token)
+
+    result["scan_status"] = (
+        "inconclusive" if budget.exhausted
+        else "partial" if budget.request_failures
+        else "complete"
+    )
+    result["request_stats"] = {
+        "sent": budget.request_count,
+        "limit": budget.max_requests,
+        "failures": budget.request_failures,
+        "limit_reached": budget.exhausted,
+    }
+    for finding in result.get("findings", []):
+        finding.setdefault("confidence", "suspected")
+    if budget.exhausted:
+        warn("Active scan stopped at its request/time limit; results are inconclusive.")
+    elif budget.request_failures:
+        warn("Some active-scan requests failed; results may be incomplete.")
+    if "findings" in result and not result["findings"] and result["scan_status"] != "complete":
+        result["status"] = "inconclusive"
+    return result
 
 
 def set_stealth_session(s: StealthSession):
@@ -51,8 +116,15 @@ def set_auth_header(header: str | None):
 
 # ── HTTP helpers ──────────────────────────────────────────────────────────────
 def _get(url, params=None, timeout=TIMEOUT, allow_redirects=True, cookies=None):
+    budget = _ACTIVE_SCAN_BUDGET.get()
+    if budget and not budget.acquire():
+        return None
     try:
-        kw = {'params': params, 'timeout': timeout, 'allow_redirects': allow_redirects}
+        kw = {
+            'params': params,
+            'timeout': timeout,
+            'allow_redirects': False if budget else allow_redirects,
+        }
         if cookies:
             kw['cookies'] = cookies
         if _auth_header:
@@ -63,12 +135,19 @@ def _get(url, params=None, timeout=TIMEOUT, allow_redirects=True, cookies=None):
                             headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'},
                             **kw)
     except Exception:
+        if budget:
+            budget.record_failure()
         return None
 
 
 def _post(url, data=None, timeout=TIMEOUT, cookies=None):
+    budget = _ACTIVE_SCAN_BUDGET.get()
+    if budget and not budget.acquire():
+        return None
     try:
         kw = {'data': data, 'timeout': timeout}
+        if budget:
+            kw['allow_redirects'] = False
         if cookies:
             kw['cookies'] = cookies
         if _auth_header:
@@ -79,6 +158,8 @@ def _post(url, data=None, timeout=TIMEOUT, cookies=None):
                              headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'},
                              **kw)
     except Exception:
+        if budget:
+            budget.record_failure()
         return None
 
 
@@ -105,24 +186,47 @@ def _same_origin(url: str, base_url: str) -> bool:
         return False
 
 
-def _run_batch(jobs, workers: int = 8):
+def _run_batch(jobs, workers: int = 4):
     """Run a sequence of zero-arg callables concurrently.
 
-    Returns the first non-None result (fast-fail for confirmed findings);
-    tolerant of per-job exceptions. jobs is an iterable of callables.
+    Stop queueing work once a result is found. jobs is an iterable of callables.
     """
-    jobs = list(jobs)
-    if not jobs:
-        return None
-    with ThreadPoolExecutor(max_workers=min(workers, max(1, len(jobs)))) as ex:
-        futs = [ex.submit(j) for j in jobs]
-        for fut in as_completed(futs):
+    job_iter = iter(jobs)
+    worker_count = max(1, workers)
+    with ThreadPoolExecutor(max_workers=worker_count) as ex:
+        pending = set()
+
+        def submit_next() -> bool:
+            budget = _ACTIVE_SCAN_BUDGET.get()
+            if budget and budget.exhausted:
+                return False
             try:
-                res = fut.result()
-            except Exception:
-                continue
-            if res:
-                return res
+                job = next(job_iter)
+            except StopIteration:
+                return False
+            pending.add(ex.submit(contextvars.copy_context().run, job))
+            return True
+
+        for _ in range(worker_count):
+            if not submit_next():
+                break
+
+        while pending:
+            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            pending.difference_update(completed)
+            for fut in completed:
+                try:
+                    res = fut.result()
+                except Exception:
+                    budget = _ACTIVE_SCAN_BUDGET.get()
+                    if budget:
+                        budget.record_failure()
+                    res = None
+                if res:
+                    for remaining in pending:
+                        remaining.cancel()
+                    return res
+                submit_next()
     return None
 
 
@@ -460,7 +564,14 @@ def _test_sqli_form(form: dict, cookies: dict = None) -> list:
     return findings
 
 
-def scan_sqli_target(target: str, form: dict | None = None, cookies: dict | None = None) -> dict:
+def scan_sqli_target(
+    target: str,
+    form: dict | None = None,
+    cookies: dict | None = None,
+    *,
+    authorized: bool = False,
+    max_requests: int = DEFAULT_MAX_REQUESTS,
+) -> dict:
     """Direct SQLi scanner for a URL or form payload.
 
     Accepts either:
@@ -470,12 +581,32 @@ def scan_sqli_target(target: str, form: dict | None = None, cookies: dict | None
     """
     if not target:
         return {'target': None, 'findings': [], 'status': 'no_target'}
+    if not authorized:
+        return {
+            'target': target,
+            'findings': [],
+            'status': 'authorization_required',
+            'scan_status': 'not_started',
+        }
+    return _run_with_budget(
+        lambda: _scan_sqli_target_impl(target, form=form, cookies=cookies),
+        max_requests,
+    )
 
+
+def _scan_sqli_target_impl(target: str, form: dict | None = None, cookies: dict | None = None) -> dict:
     if isinstance(target, dict):
         form = target
         target = form.get('action') or form.get('url') or 'https://example.com'
 
     if form:
+        base_url = _build_url(target)
+        if not _same_origin(form.get('action', ''), base_url):
+            return {
+                'target': target,
+                'findings': [],
+                'status': 'out_of_scope',
+            }
         findings = _test_sqli_form(form, cookies=cookies)
         return {'target': target, 'findings': findings, 'status': 'ok' if findings else 'no_findings'}
 
@@ -508,35 +639,84 @@ def discover_forms(target: str, cookies: dict = None) -> list:
     return [f for f in forms if _same_origin(f.get('action', ''), base)]
 
 
-def inject_test_forms(forms: list, include: bool = True, cookies: dict = None) -> dict:
+def inject_test_forms(
+    forms: list,
+    include: bool = True,
+    cookies: dict = None,
+    *,
+    target: str | None = None,
+    authorized: bool = False,
+    max_requests: int = DEFAULT_MAX_REQUESTS,
+) -> dict:
     """Run injection tests (SQLi + XSS) against discovered form endpoints.
 
     forms: list of normalized form dicts (from discover_forms). include is kept
-    for signature compatibility; always tests both SQLi and XSS.
+    for signature compatibility; always tests both SQLi and XSS. The forms must
+    be scoped to target, and active tests require explicit authorization.
     Returns {'targets': n, 'findings': [...], 'total': n}.
     """
+    if not authorized:
+        return {'targets': 0, 'findings': [], 'total': 0, 'status': 'authorization_required'}
+    if not target:
+        return {'targets': 0, 'findings': [], 'total': 0, 'status': 'target_required'}
+    return _run_with_budget(
+        lambda: _inject_test_forms_impl(forms, cookies, _build_url(target)),
+        max_requests,
+    )
+
+
+def _inject_test_forms_impl(forms: list, cookies: dict, base_url: str) -> dict:
     findings = []
-    for f in forms[:15]:
+    scoped_forms = [
+        form for form in forms
+        if _same_origin(form.get('action', ''), base_url)
+    ][:15]
+    for f in scoped_forms:
         try:
             findings.extend(_test_sqli_form(f, cookies=cookies))
             findings.extend(_test_xss_form(f, cookies=cookies))
         except Exception:
+            budget = _ACTIVE_SCAN_BUDGET.get()
+            if budget:
+                budget.record_failure()
             continue
-    return {'targets': len(forms), 'findings': findings, 'total': len(findings)}
+    return {'targets': len(scoped_forms), 'findings': findings, 'total': len(findings)}
 
 
-def scan_and_inject(target: str, cookies: dict = None) -> dict:
+def scan_and_inject(
+    target: str,
+    cookies: dict = None,
+    *,
+    authorized: bool = False,
+    max_requests: int = DEFAULT_MAX_REQUESTS,
+) -> dict:
     """One-shot: fetch a URL, detect its form(s), and injection-test them.
 
     Convenience wrapper for "enter URL → find the form endpoint → test
     SQLi/XSS injection" in a single call.
     """
+    if not authorized:
+        return {
+            'target': target,
+            'forms': 0,
+            'findings': [],
+            'total': 0,
+            'status': 'authorization_required',
+            'scan_status': 'not_started',
+        }
+    return _run_with_budget(
+        lambda: _scan_and_inject_impl(target, cookies),
+        max_requests,
+    )
+
+
+def _scan_and_inject_impl(target: str, cookies: dict = None) -> dict:
     base = _build_url(target)
     forms = discover_forms(base, cookies=cookies)
     if not forms:
         return {'target': base, 'forms': 0, 'findings': [], 'total': 0,
                 'status': 'no_forms'}
-    res = inject_test_forms(forms, cookies=cookies)
+    res = _inject_test_forms_impl(forms, cookies, base)
     res['target'] = base
     res['forms'] = len(forms)
     res['status'] = 'ok' if res['total'] else 'no_findings'
@@ -559,20 +739,46 @@ def _test_open_redirect(base_url: str, params: list, cookies: dict = None) -> li
     findings = []
     # Combine discovered params with known redirect param names
     test_params = list(set(params + REDIRECT_PARAMS))
+    baseline = _get(base_url, allow_redirects=False, cookies=cookies)
+    baseline_location = (
+        baseline.headers.get('Location', '')
+        if baseline and baseline.status_code in (301, 302, 303, 307, 308)
+        else ''
+    )
+    baseline_target = urllib.parse.urlparse(
+        urllib.parse.urljoin(baseline.url, baseline_location)
+    ) if baseline_location else None
 
     def _try(args):
         param, payload = args
         r = _get(base_url, params={param: payload}, allow_redirects=False, cookies=cookies)
         if r and r.status_code in (301, 302, 303, 307, 308):
             loc = r.headers.get('Location', '')
-            if 'evil.com' in loc:
+            redirect_target = urllib.parse.urlparse(urllib.parse.urljoin(r.url, loc))
+            if (
+                redirect_target.scheme in ('http', 'https')
+                and redirect_target.hostname == 'evil.com'
+            ):
+                baseline_host = baseline_target.hostname if baseline_target else None
+                if baseline_host == redirect_target.hostname:
+                    return None
+                confidence = (
+                    'confirmed'
+                    if baseline is not None and baseline.status_code < 400
+                    else 'suspected'
+                )
                 return {
                     'type': 'Open Redirect',
                     'severity': 'MEDIUM',
+                    'confidence': confidence,
                     'param': param,
                     'payload': payload,
                     'location': loc,
                     'url': r.url,
+                    'evidence': (
+                        f"Parameter produced external redirect to {redirect_target.hostname}; "
+                        f"baseline host was {baseline_host or 'not available'}"
+                    ),
                 }
         return None
 
@@ -768,8 +974,35 @@ def _test_idor_hint(base_url: str, params: list, cookies: dict = None) -> list:
 
 
 # ── Main Entry Point ──────────────────────────────────────────────────────────
-def active_vuln_scan(target: str, use_ssl: bool = False,
-                     crawl_data: dict = None, cookies: dict = None) -> dict:
+def active_vuln_scan(
+    target: str,
+    use_ssl: bool = False,
+    crawl_data: dict = None,
+    cookies: dict = None,
+    *,
+    authorized: bool = False,
+    max_requests: int = DEFAULT_MAX_REQUESTS,
+) -> dict:
+    if not authorized:
+        return {
+            'target': target,
+            'findings': [],
+            'total': 0,
+            'status': 'authorization_required',
+            'scan_status': 'not_started',
+        }
+    return _run_with_budget(
+        lambda: _active_vuln_scan_impl(target, use_ssl, crawl_data, cookies),
+        max_requests,
+    )
+
+
+def _active_vuln_scan_impl(
+    target: str,
+    use_ssl: bool = False,
+    crawl_data: dict = None,
+    cookies: dict = None,
+) -> dict:
     """
     Active vulnerability scanner.
     If crawl_data is provided (from modules.crawler), tests are run against
@@ -875,6 +1108,9 @@ def active_vuln_scan(target: str, use_ssl: bool = False,
                 hits = fn(url, params, cookies=cookies)
                 all_findings.extend(hits)
             except Exception:
+                budget = _ACTIVE_SCAN_BUDGET.get()
+                if budget:
+                    budget.record_failure()
                 pass
 
     # Test forms (POST-based)
@@ -887,6 +1123,9 @@ def active_vuln_scan(target: str, use_ssl: bool = False,
                 all_findings.extend(_test_xss_form(form, cookies=cookies))
                 all_findings.extend(_test_sqli_form(form, cookies=cookies))
             except Exception:
+                budget = _ACTIVE_SCAN_BUDGET.get()
+                if budget:
+                    budget.record_failure()
                 pass
 
     print('\n')
@@ -913,6 +1152,7 @@ def active_vuln_scan(target: str, use_ssl: bool = False,
             sev = f.get('severity', 'INFO')
             col = R if sev == 'CRITICAL' else (Y if sev in ('HIGH', 'MEDIUM') else C)
             print(f"  {BR}{col}[{sev}]{RS}  {BR}{W}{f['type']}{RS}")
+            print(f"         {DM}Confidence:{RS} {f['confidence']}")
             print(f"         {DM}Param   :{RS} {f.get('param', 'N/A')}")
             print(f"         {DM}Payload :{RS} {f.get('payload', 'N/A')[:60]}")
             if f.get('evidence'):
