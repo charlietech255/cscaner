@@ -748,7 +748,7 @@ def detect_waf(target: str, use_ssl: bool = False) -> str | None:
     # Fallback: check if the domain resolves to a Cloudflare IP
     try:
         import socket
-        from modules.osnit_origin_ip import _is_cloudflare_ip
+        from modules.osint_origin_ip import _is_cloudflare_ip
         hostname = _extract_hostname(target)
         infos = socket.getaddrinfo(hostname, None, socket.AF_INET)
         ips = list(set(info[4][0] for info in infos))
@@ -770,13 +770,13 @@ def _show_waf_origin_ip(target: str):
     """Run origin-IP discovery when a Cloudflare/WAF fronting IP is detected
     and display the real origin IP alongside the Cloudflare IP."""
     try:
-        from modules.osnit_origin_ip import maybe_show_origin
+        from modules.osint_origin_ip import maybe_show_origin
         hostname = _extract_hostname(target)
         print()
         info(f"{BR}{Y}Cloudflare/WAF IP detected — searching for the real origin IP...{RS}")
         report = maybe_show_origin(hostname)
         if report:
-            from modules.osnit_origin_ip import OriginIPReport
+            from modules.osint_origin_ip import OriginIPReport
             return report
     except ImportError:
         pass

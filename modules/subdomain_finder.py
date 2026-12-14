@@ -75,7 +75,7 @@ def _resolve(name: str):
 
 def _is_cloudflare(ip: str) -> bool:
     try:
-        from modules.osnit_origin_ip import _is_cloudflare_ip
+        from modules.osint_origin_ip import _is_cloudflare_ip
         return bool(ip and ip != 'unresolved' and _is_cloudflare_ip(ip))
     except ImportError:
         return False

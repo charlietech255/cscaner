@@ -361,10 +361,10 @@ class CliParserTests(unittest.TestCase):
 
 
 class OriginIPDiscoveryTests(unittest.TestCase):
-    """Tests for the osnit_origin_ip module."""
+    """Tests for the osint_origin_ip module."""
 
     def test_origin_candidate_dedupe_merges_sources(self):
-        from modules.osnit_origin_ip import OriginCandidate, OriginIPReport
+        from modules.osint_origin_ip import OriginCandidate, OriginIPReport
 
         report = OriginIPReport(domain="example.com")
         report.add(OriginCandidate(ip="1.2.3.4", source="mx:mail", evidence="lead A", confidence="possible"))
@@ -376,7 +376,7 @@ class OriginIPDiscoveryTests(unittest.TestCase):
         self.assertIn("cert_sh:old", report.candidates[0].source)
 
     def test_is_cloudflare_ip_matches_published_ranges(self):
-        from modules.osnit_origin_ip import _is_cloudflare_ip
+        from modules.osint_origin_ip import _is_cloudflare_ip
 
         self.assertTrue(_is_cloudflare_ip("104.16.5.5"))
         self.assertTrue(_is_cloudflare_ip("172.67.214.70"))
@@ -385,14 +385,14 @@ class OriginIPDiscoveryTests(unittest.TestCase):
         self.assertFalse(_is_cloudflare_ip("8.8.8.8"))
 
     def test_find_origin_ip_returns_report_shape(self):
-        from modules.osnit_origin_ip import find_origin_ip
+        from modules.osint_origin_ip import find_origin_ip
 
         report = find_origin_ip("https://mruhakika.site", verify=False)
         self.assertIsNotNone(report.cf_ips)
         self.assertIsInstance(report.candidates, list)
 
     def test_crtsh_query_returns_candidates_or_empty_list(self):
-        from modules.osnit_origin_ip import _query_crtsh
+        from modules.osint_origin_ip import _query_crtsh
 
         results = _query_crtsh("example.com")
         self.assertIsInstance(results, list)
@@ -584,16 +584,20 @@ class ResponsiveUiAndReportTests(unittest.TestCase):
         crawler = crawler_mod.WebCrawler("https://example.com", max_depth=1, max_pages=10)
         crawler.forms = [
             {"method": "GET", "action": "https://example.com/search.php", "all_param_names": ["q"]},
-            {"method": "GET", "action": "https://example.com/search.php", "all_param_names": ["q"]},
+            {"method": "GET", "action": "https://example.com/search.php?q=test", "all_param_names": ["q"]},
             {"method": "POST", "action": "https://example.com/login.php", "all_param_names": ["username", "password"]},
-            {"method": "GET", "action": "https://example.com/search.php", "all_param_names": ["q"]},
+            {"method": "GET", "action": "https://example.com/cart.php?add=1", "all_param_names": ["qty", "set"]},
+            {"method": "GET", "action": "https://example.com/cart.php?add=10", "all_param_names": ["qty", "set", "coupon"]},
         ]
         deduped = crawler._deduplicated_forms()
-        self.assertEqual(len(deduped), 2)
-        self.assertEqual(deduped[0]["action"], "https://example.com/search.php")
-        self.assertEqual(deduped[0]["count"], 3)
-        self.assertEqual(deduped[1]["action"], "https://example.com/login.php")
+        self.assertEqual(len(deduped), 3)
+        self.assertEqual(deduped[0]["path"], "/search.php")
+        self.assertEqual(deduped[0]["count"], 2)
+        self.assertEqual(deduped[1]["path"], "/login.php")
         self.assertEqual(deduped[1]["count"], 1)
+        self.assertEqual(deduped[2]["path"], "/cart.php")
+        self.assertEqual(deduped[2]["count"], 2)
+        self.assertEqual(deduped[2]["params"], ["coupon", "qty", "set"])
 
     def test_report_builder_renders_clean_txt_and_xss_safe_html(self):
         from modules.report_builder import extract_report_metrics, render_html_report, render_txt_report
@@ -631,6 +635,149 @@ class ResponsiveUiAndReportTests(unittest.TestCase):
         self.assertIn("Reflected XSS", html)
         self.assertNotIn("<script>alert(1)</script>", html)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+
+
+class SeniorEngineeringUpgradeTests(unittest.TestCase):
+    def test_build_parser_supports_pipeline_and_concurrency_flags(self):
+        args = build_parser().parse_args([
+            "-l", "scope.txt",
+            "--stdin",
+            "--jsonl",
+            "-o", "out.html",
+            "--concurrency", "12",
+            "-y",
+            "-m", "crawl",
+        ])
+        self.assertEqual(args.targets_file, "scope.txt")
+        self.assertTrue(args.stdin)
+        self.assertTrue(args.jsonl)
+        self.assertEqual(args.output, "out.html")
+        self.assertEqual(args.concurrency, 12)
+        self.assertTrue(args.yes)
+        self.assertEqual(args.module, "crawl")
+
+    def test_load_targets_deduplicates_and_skips_comments(self):
+        import io
+        import tempfile
+        from cscan import load_targets
+
+        with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as tmp:
+            tmp.write("# scope file\n\nhttps://a.example\n b.example \n")
+            tmp_path = tmp.name
+
+        try:
+            stdin_buf = io.StringIO("https://a.example\nc.example\n# comment\n")
+            targets = load_targets(
+                target="a.example",
+                targets_file=tmp_path,
+                stdin_stream=stdin_buf,
+            )
+            self.assertEqual(
+                targets,
+                ["https://a.example", "https://b.example", "https://c.example"],
+            )
+        finally:
+            os.unlink(tmp_path)
+
+    def test_concurrent_crawler_respects_max_pages_and_collects_results(self):
+        pages = {
+            "https://crawl.example": '<a href="/p1?id=1">1</a><a href="/p2?q=a">2</a><a href="/p3">3</a>',
+            "https://crawl.example/p1?id=1": '<form action="/login" method="POST"><input name="user"></form><a href="/p4">4</a>',
+            "https://crawl.example/p2?q=a": '<a href="/p5">5</a>',
+            "https://crawl.example/p3": '<p>three</p>',
+            "https://crawl.example/p4": '<p>four</p>',
+            "https://crawl.example/p5": '<p>five</p>',
+        }
+
+        def fake_get(url, **_kwargs):
+            if url.endswith("robots.txt") or "cscan_probe_" in url:
+                return SimpleNamespace(status_code=404, text="", content=b"", headers={}, cookies={})
+            html = pages.get(url, "<p>ok</p>")
+            return SimpleNamespace(
+                status_code=200,
+                text=html,
+                content=html.encode(),
+                headers={"Content-Type": "text/html", "Server": "nginx"},
+                cookies={},
+            )
+
+        with patch.object(crawler_mod, "_get", side_effect=fake_get):
+            crawler = crawler_mod.WebCrawler(
+                "https://crawl.example",
+                max_depth=2,
+                max_pages=4,
+                workers=4,
+                respect_robots=False,
+            )
+            result = crawler.crawl()
+
+        self.assertLessEqual(len(crawler.visited), 4)
+        self.assertGreaterEqual(result["pages_crawled"], 1)
+        self.assertIn("Server: nginx", result["technologies"])
+
+    def test_ssrf_suppresses_baseline_and_echoed_false_positives(self):
+        def fake_echo_get(url, params=None, **_kwargs):
+            if not params:
+                return SimpleNamespace(status_code=200, text="Welcome to localhost portal", url=url)
+            val = next(iter(params.values()))
+            return SimpleNamespace(
+                status_code=200,
+                text=f"Welcome to localhost portal; invalid target: {val}",
+                url=url,
+            )
+
+        with patch.object(active_vuln_mod, "_get", side_effect=fake_echo_get):
+            self.assertEqual(active_vuln_mod._test_ssrf("https://target.example/", ["url"]), [])
+
+        def fake_meta_get(url, params=None, **_kwargs):
+            if not params:
+                return SimpleNamespace(status_code=200, text="OK", url=url)
+            val = next(iter(params.values()))
+            if "169.254.169.254" in val:
+                return SimpleNamespace(status_code=200, text="ami-id: ami-0abcdef1234567890", url=url)
+            return SimpleNamespace(status_code=200, text="OK", url=url)
+
+        with patch.object(active_vuln_mod, "_get", side_effect=fake_meta_get):
+            hits = active_vuln_mod._test_ssrf("https://target.example/", ["url"])
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["confidence"], "confirmed")
+            self.assertEqual(hits[0]["severity"], "CRITICAL")
+
+    def test_sqli_boolean_blind_suppresses_reflected_dynamic_noise(self):
+        # Dynamic page with 20-byte nonce variance and reflected parameter — NOT vulnerable
+        counter = {"n": 0}
+
+        def fake_dynamic_get(url, params=None, **_kwargs):
+            counter["n"] += 1
+            val = next(iter((params or {}).values()), "")
+            nonce = "x" * (10 if counter["n"] % 2 else 30)
+            return SimpleNamespace(
+                status_code=200,
+                text=f"<html>{nonce} Search results for: {val}</html>",
+                url=url,
+            )
+
+        with patch.object(active_vuln_mod, "_get", side_effect=fake_dynamic_get):
+            with patch.object(active_vuln_mod, "_run_batch", return_value=None):
+                hits = active_vuln_mod._test_sqli("https://target.example/search", ["q"])
+                self.assertEqual(hits, [])
+
+        # Genuine boolean divergence: 1=1 matches baseline, 1=2 omits result block (>120B shorter)
+        def fake_vuln_get(url, params=None, **_kwargs):
+            val = next(iter((params or {}).values()), "")
+            if "1=2" in val:
+                return SimpleNamespace(status_code=200, text="<html>No items found.</html>", url=url)
+            return SimpleNamespace(
+                status_code=200,
+                text="<html>" + ("Item details row. " * 12) + "</html>",
+                url=url,
+            )
+
+        with patch.object(active_vuln_mod, "_get", side_effect=fake_vuln_get):
+            with patch.object(active_vuln_mod, "_run_batch", return_value=None):
+                hits = active_vuln_mod._test_sqli("https://target.example/item", ["id"])
+                self.assertTrue(any(h["type"] == "SQL Injection (Boolean Blind)" for h in hits))
+                self.assertEqual(hits[0]["confidence"], "confirmed")
 
 
 if __name__ == "__main__":

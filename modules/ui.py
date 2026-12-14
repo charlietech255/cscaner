@@ -243,6 +243,7 @@ def kv_card(title: str, items: list, right_tag: str = '', accent: str = C, compa
     Render a responsive rounded card containing (label, value) pairs.
     Automatically stacks on narrow Termux screens and pairs on wider displays
     (or when compact_pairs=True for short numeric metrics).
+    Supports multi-line values when value is a list/tuple of strings.
     """
     w = term_width()
     inner = max(26, w - 4)
@@ -269,28 +270,35 @@ def kv_card(title: str, items: list, right_tag: str = '', accent: str = C, compa
     # Decide if 2-column pairing fits cleanly
     can_pair = compact_pairs and inner >= 36
     if can_pair:
-        col_w = (inner - 2) // 2
+        col_w = (inner - 3) // 2
+        right_w = inner - col_w - 3
         idx = 0
         while idx < len(items):
             k1, v1 = items[idx]
             cell1 = _fmt_kv_cell(k1, v1, col_w)
             if idx + 1 < len(items):
                 k2, v2 = items[idx + 1]
-                cell2 = _fmt_kv_cell(k2, v2, inner - col_w - 2)
-                row_txt = f"{cell1}  {cell2}"
+                cell2 = _fmt_kv_cell(k2, v2, right_w)
+                row_txt = f"{cell1} {DM}{accent}│{RS} {cell2}"
                 idx += 2
             else:
                 row_txt = pad_ansi(cell1, inner)
                 idx += 1
             lines.append(f"{BR}{accent}│{RS} {pad_ansi(row_txt, inner)} {BR}{accent}│{RS}")
     else:
-        max_k = min(13, max((vis_len(str(k)) for k, _ in items), default=6))
-        val_w = max(10, inner - max_k - 2)
+        max_k = min(11, max((vis_len(str(k)) for k, _ in items), default=6))
+        val_w = max(12, inner - max_k - 2)
         for k, v in items:
-            k_str = f"{DM}{str(k):<{max_k}}{RS}"
-            v_str = truncate_ansi(str(v), val_w)
-            row_txt = f"{k_str}  {v_str}"
-            lines.append(f"{BR}{accent}│{RS} {pad_ansi(row_txt, inner)} {BR}{accent}│{RS}")
+            values = list(v) if isinstance(v, (list, tuple)) else [v]
+            if not values:
+                continue
+            k_str = f"{DM}{pad_ansi(truncate_ansi(str(k), max_k), max_k)}{RS}"
+            blank_k = ' ' * max_k
+            for row_i, val_item in enumerate(values):
+                lbl_part = k_str if row_i == 0 else blank_k
+                v_str = truncate_ansi(str(val_item), val_w)
+                row_txt = f"{lbl_part}  {v_str}"
+                lines.append(f"{BR}{accent}│{RS} {pad_ansi(row_txt, inner)} {BR}{accent}│{RS}")
 
     lines.append(f"{BR}{accent}╰{'─' * (inner + 2)}╯{RS}")
     print("\n".join(lines))
@@ -300,9 +308,13 @@ def _fmt_kv_cell(label: str, value: str, width: int) -> str:
     val_s = str(value)
     val_len = vis_len(val_s)
     lbl_budget = max(4, width - val_len - 1)
-    lbl_s = truncate_plain(str(label), lbl_budget)
+    lbl_raw = str(label)
+    if '\x1b[' in lbl_raw:
+        lbl_s = truncate_ansi(lbl_raw, lbl_budget)
+    else:
+        lbl_s = f"{DM}{truncate_plain(lbl_raw, lbl_budget)}{RS}"
     gap = max(1, width - vis_len(lbl_s) - val_len)
-    return pad_ansi(f"{DM}{lbl_s}{RS}{' ' * gap}{val_s}", width)
+    return pad_ansi(f"{lbl_s}{' ' * gap}{val_s}", width)
 
 
 def finding_card(severity: str, title: str, fields: list, confidence: str = None):
@@ -426,7 +438,7 @@ def _menu_groups() -> list:
             ("19", T("sm19")), ("22", T("sm22")),
             ("23", T("sm23")),
         ]),
-        ("STEALTH & OPSEC", B, [
+        ("REQUEST PROFILES & WAF", B, [
             ("24", T("sm24")), ("26", "CF WAF Bypass (solve)"),
             ("25", T("sm25")), ("27", "CF Bypass + Inject Session"),
         ]),
@@ -436,7 +448,7 @@ def _menu_groups() -> list:
             ("30", "Form Login Tester"), ("34", "JS Secret Scanner"),
             ("31", "Screenshot Recon"),
         ]),
-        ("ACTIVE EXPLOITATION", R, [
+        ("ACTIVE VERIFICATION", R, [
             ("35", "Active Vuln (XSS/SQLi/SSRF)"), ("38", "UDP Scanner (SNMP/NTP)"),
             ("36", "Live CVE Map (NVD API)"),      ("39", "Deep SSL/TLS Audit"),
             ("37", "NVD Manual CVE Lookup"),       ("40", "OSINT Passive Recon"),
@@ -804,8 +816,8 @@ def print_table(headers: list, rows: list):
             col_w[i] = max(col_w[i], vis_len(str(cell)))
 
     # Clamp total table width to terminal width so borders never wrap
-    # Total width = 2 (indent) + 1 (left border) + sum(w + 3 for w in col_w)
-    avail = max(24, term_width() - 3 - (3 * column_count))
+    # Total width = 1 (left border) + sum(w + 3 for w in col_w)
+    avail = max(24, term_width() - 1 - (3 * column_count))
     total_w = sum(col_w)
     if total_w > avail:
         min_col = 4
@@ -815,30 +827,33 @@ def print_table(headers: list, rows: list):
                 break
             col_w[widest] -= 1
 
-    top = f"  {C}╭" + "┬".join("─" * (w + 2) for w in col_w) + f"╮{RS}"
-    mid = f"  {C}├" + "┼".join("─" * (w + 2) for w in col_w) + f"┤{RS}"
-    bot = f"  {C}╰" + "┴".join("─" * (w + 2) for w in col_w) + f"╯{RS}"
+    top = f"{C}╭" + "┬".join("─" * (w + 2) for w in col_w) + f"╮{RS}"
+    mid = f"{C}├" + "┼".join("─" * (w + 2) for w in col_w) + f"┤{RS}"
+    bot = f"{C}╰" + "┴".join("─" * (w + 2) for w in col_w) + f"╯{RS}"
 
     hdr_cells = [
         f" {BR}{W}{pad_ansi(truncate_plain(h, col_w[i]), col_w[i])}{RS} "
         for i, h in enumerate(normalized_headers)
     ]
     print(top)
-    print(f"  {C}│" + f"{C}│".join(hdr_cells) + f"{C}│{RS}")
+    print(f"{C}│" + f"{C}│".join(hdr_cells) + f"{C}│{RS}")
     print(mid)
 
     for row in normalized_rows:
         cells = []
         for i, cell in enumerate(row):
             s = str(cell)
-            upper = s.upper()
-            colour = (
-                G if ('OPEN' in upper or '+' in s or '✓' in s)
-                else (R if ('VULN' in upper or 'CRIT' in upper or 'FAIL' in upper) else W)
-            )
             trimmed = truncate_ansi(s, col_w[i])
-            cells.append(f" {colour}{pad_ansi(trimmed, col_w[i])}{RS} ")
-        print(f"  {C}│" + f"{C}│".join(cells) + f"{C}│{RS}")
+            if '\x1b[' in s:
+                cells.append(f" {pad_ansi(trimmed, col_w[i])}{RS} ")
+            else:
+                upper = s.upper()
+                colour = (
+                    G if ('OPEN' in upper or '+' in s or '✓' in s)
+                    else (R if ('VULN' in upper or 'CRIT' in upper or 'FAIL' in upper) else W)
+                )
+                cells.append(f" {colour}{pad_ansi(trimmed, col_w[i])}{RS} ")
+        print(f"{C}│" + f"{C}│".join(cells) + f"{C}│{RS}")
     print(bot)
 
 

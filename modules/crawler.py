@@ -11,6 +11,7 @@ import re
 import time
 import random
 import hashlib
+import threading
 from urllib.parse import urlparse, urljoin, parse_qs, urlencode
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -23,7 +24,7 @@ requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 from modules.stealth import StealthSession
 from modules.ui import (
     section, sub_header, ok, warn, alert, info, critical, bold, divider,
-    kv_card, pill_grid, LiveProgress, progress_bar, progress_done,
+    kv_card, pill_grid, print_table, LiveProgress, progress_bar, progress_done,
     truncate_plain, term_width, G, R, Y, C, M, W, BR, DM, RS
 )
 
@@ -94,22 +95,27 @@ def _impersonation_name():
     return 'requests + full Chrome headers (HTTP/1.1)'
 
 
+_thread_local = threading.local()
+
+
 def _curl_get(url, timeout, allow_redirects, cookies, headers):
-    global _curl_session
-    if _curl_session is None:
-        _curl_session = _curl_cffi.Session(impersonate='chrome')
-    return _curl_session.get(url, timeout=timeout, allow_redirects=allow_redirects,
-                             cookies=cookies, headers=headers,
-                             verify=not _insecure_ssl)
+    sess = getattr(_thread_local, 'curl_session', None)
+    if sess is None:
+        sess = _curl_cffi.Session(impersonate='chrome')
+        _thread_local.curl_session = sess
+    return sess.get(url, timeout=timeout, allow_redirects=allow_redirects,
+                    cookies=cookies, headers=headers,
+                    verify=not _insecure_ssl)
 
 
 def _plain_get(url, timeout, allow_redirects, cookies, headers):
-    global _plain_session
-    if _plain_session is None:
-        _plain_session = requests.Session()
-        _plain_session.headers.update(_BROWSER_HEADERS)
-    return _plain_session.get(url, timeout=timeout, allow_redirects=allow_redirects,
-                              cookies=cookies, headers=headers, verify=not _insecure_ssl)
+    sess = getattr(_thread_local, 'plain_session', None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update(_BROWSER_HEADERS)
+        _thread_local.plain_session = sess
+    return sess.get(url, timeout=timeout, allow_redirects=allow_redirects,
+                    cookies=cookies, headers=headers, verify=not _insecure_ssl)
 
 
 def _get(url, timeout=TIMEOUT, allow_redirects=True, cookies=None, headers=None):
@@ -296,7 +302,7 @@ class WebCrawler:
 
     def __init__(self, base_url: str, max_depth: int = 3, max_pages: int = 100,
                  cookies: dict = None, auth_header: str = None,
-                 workers: int = 5, respect_robots: bool = True):
+                 workers: int = 8, respect_robots: bool = True):
         self.base_url = base_url.rstrip('/')
         self.parsed_base = urlparse(self.base_url)
         self.domain = self.parsed_base.hostname
@@ -304,7 +310,8 @@ class WebCrawler:
         self.max_pages = max_pages
         self.cookies = cookies or {}
         self.auth_header = auth_header
-        self.workers = workers
+        self.workers = max(1, int(workers or 1))
+        self._lock = threading.Lock()
 
         # Results
         self.visited = set()
@@ -389,15 +396,15 @@ class WebCrawler:
             return False
         return hashlib.md5(content).hexdigest() == self._catch_all_hash
 
-    def _crawl_page(self, url: str, depth: int) -> list:
-        """Crawl a single page and return discovered URLs."""
-        if len(self.visited) >= self.max_pages:
-            return []
-
+    def _crawl_page(self, url: str, depth: int, enforce_budget: bool = True) -> list:
+        """Crawl a single page thread-safely and return newly discovered URLs."""
         norm = self._normalize_url(url)
-        if norm in self.visited:
-            return []
-        self.visited.add(norm)
+        with self._lock:
+            if enforce_budget and len(self.visited) >= self.max_pages:
+                return []
+            if norm in self.visited:
+                return []
+            self.visited.add(norm)
 
         # Skip non-HTML resources
         skip_ext = ('.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.css',
@@ -406,17 +413,15 @@ class WebCrawler:
         if any(url.lower().endswith(ext) for ext in skip_ext):
             return []
 
-        headers = {}
-        if self.auth_header:
-            headers['Authorization'] = self.auth_header
-
-        r = _get(url, cookies=self.cookies, headers=headers if headers else None)
+        headers = {'Authorization': self.auth_header} if self.auth_header else None
+        r = _get(url, cookies=self.cookies, headers=headers)
         if not r:
             return []
 
         # Track error pages
         if r.status_code >= 400:
-            self.error_pages[url] = r.status_code
+            with self._lock:
+                self.error_pages[url] = r.status_code
             return []
 
         # Skip catch-all pages
@@ -425,65 +430,67 @@ class WebCrawler:
 
         content_type = r.headers.get('Content-Type', '')
 
-        # Track page info
+        # Track page info & headers outside lock first
         title_match = re.search(r'<title[^>]*>([^<]+)</title>', r.text, re.I)
-        self.pages[url] = {
+        page_info = {
             'status': r.status_code,
             'size': len(r.content),
             'title': title_match.group(1).strip() if title_match else '',
             'content_type': content_type,
         }
 
-        # Technology detection from headers
+        techs = set()
         server = r.headers.get('Server', '')
         if server:
-            self.technologies.add(f'Server: {server}')
+            techs.add(f'Server: {server}')
         powered = r.headers.get('X-Powered-By', '')
         if powered:
-            self.technologies.add(f'X-Powered-By: {powered}')
+            techs.add(f'X-Powered-By: {powered}')
         for cookie_name in r.cookies.keys():
             if 'PHPSESSID' in cookie_name.upper():
-                self.technologies.add('PHP')
+                techs.add('PHP')
             elif 'JSESSIONID' in cookie_name.upper():
-                self.technologies.add('Java/Servlet')
+                techs.add('Java/Servlet')
             elif 'ASP.NET' in cookie_name.upper():
-                self.technologies.add('ASP.NET')
+                techs.add('ASP.NET')
             elif 'laravel' in cookie_name.lower():
-                self.technologies.add('Laravel')
+                techs.add('Laravel')
 
-        # Extract URL parameters
-        params = _extract_params_from_url(url)
-        for param_name in params:
-            if param_name not in self.parameters:
-                self.parameters[param_name] = set()
-            self.parameters[param_name].add(url)
-
-        # Email extraction
+        url_params = _extract_params_from_url(url)
         email_re = re.compile(r'[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}')
-        self.emails.update(email_re.findall(r.text[:50000]))
+        found_emails = email_re.findall(r.text[:50000])
+
+        with self._lock:
+            self.pages[url] = page_info
+            self.technologies.update(techs)
+            for param_name in url_params:
+                self.parameters.setdefault(param_name, set()).add(url)
+            self.emails.update(found_emails)
 
         # Don't parse non-HTML
         if 'html' not in content_type and 'text' not in content_type:
             return []
 
-        # Parse HTML
+        # Parse HTML & fetch scripts without holding the lock
         new_urls = []
+        local_forms = []
+        local_param_names = []
+        local_comments = []
+        local_js_endpoints = set()
+        local_js_secrets = []
+
         try:
             parser = _PageParser(url)
             parser.feed(r.text)
 
-            # Collect forms
             for form in parser.forms:
                 form['page_url'] = url
-                # Extract all parameter names from form
                 all_params = []
                 for inp in form.get('inputs', []):
                     name = inp.get('name', '')
                     if name:
                         all_params.append(name)
-                        if name not in self.parameters:
-                            self.parameters[name] = set()
-                        self.parameters[name].add(url)
+                        local_param_names.append(name)
                 for sel in form.get('selects', []):
                     name = sel.get('name', '')
                     if name:
@@ -493,62 +500,61 @@ class WebCrawler:
                     if name:
                         all_params.append(name)
                 form['all_param_names'] = all_params
-                self.forms.append(form)
+                local_forms.append(form)
 
-            # Collect comments
-            self.comments.extend(parser.comments[:20])
+            local_comments.extend(parser.comments[:20])
 
-            # Collect links for further crawling
             if depth < self.max_depth:
+                with self._lock:
+                    visited_snapshot = set(self.visited)
                 for link in parser.links:
                     if link.startswith('__param__:'):
                         continue
                     if self._is_same_domain(link):
                         norm_link = self._normalize_url(link)
-                        if norm_link not in self.visited:
+                        if norm_link not in visited_snapshot:
                             new_urls.append((link, depth + 1))
 
-            # Process JS files
-            for js_url in parser.scripts[:20]:  # cap JS files per page
-                # Never send authenticated crawler state to third-party scripts.
+            for js_url in parser.scripts[:20]:
                 if not self._is_same_domain(js_url):
                     continue
-                headers = {'Authorization': self.auth_header} if self.auth_header else None
                 js_r = _get(js_url, timeout=5, cookies=self.cookies, headers=headers)
                 if js_r and js_r.status_code == 200 and len(js_r.content) < 2_000_000:
-                    endpoints = _extract_js_endpoints(js_r.text)
-                    for ep in endpoints:
+                    for ep in _extract_js_endpoints(js_r.text):
                         full = urljoin(self.base_url, ep)
                         if self._is_same_domain(full):
-                            self.js_endpoints.add(full)
-                    secrets = _extract_js_secrets(js_r.text)
-                    self.js_secrets.extend(secrets)
+                            local_js_endpoints.add(full)
+                    local_js_secrets.extend(_extract_js_secrets(js_r.text))
 
-            # Also check inline scripts
             inline_scripts = re.findall(r'<script[^>]*>(.*?)</script>', r.text, re.S | re.I)
             for script_body in inline_scripts[:10]:
                 if len(script_body) > 20:
-                    endpoints = _extract_js_endpoints(script_body)
-                    for ep in endpoints:
+                    for ep in _extract_js_endpoints(script_body):
                         full = urljoin(self.base_url, ep)
-                        self.js_endpoints.add(full)
-                    secrets = _extract_js_secrets(script_body)
-                    self.js_secrets.extend(secrets)
-
+                        local_js_endpoints.add(full)
+                    local_js_secrets.extend(_extract_js_secrets(script_body))
         except Exception:
             pass
+
+        with self._lock:
+            self.forms.extend(local_forms)
+            for pname in local_param_names:
+                self.parameters.setdefault(pname, set()).add(url)
+            self.comments.extend(local_comments)
+            self.js_endpoints.update(local_js_endpoints)
+            self.js_secrets.extend(local_js_secrets)
 
         return new_urls
 
     def crawl(self) -> dict:
         """
-        Run the full crawl. Returns a structured result dict.
+        Run the full concurrent crawl. Returns a structured result dict.
         """
         section("WEB CRAWLER", subtitle="Attack Surface Discovery")
 
         scope_items = [
             ("Target", f"{BR}{W}{self.base_url}{RS}"),
-            ("Scope", f"{W}depth {self.max_depth}  {DM}·{RS}  {W}max {self.max_pages} pages{RS}"),
+            ("Scope", f"{W}depth {self.max_depth}  {DM}·{RS}  {W}max {self.max_pages} pages  {DM}·{RS}  {W}{self.workers} workers{RS}"),
             ("Client", f"{C}{_impersonation_name()}{RS}"),
         ]
         if self.cookies or self.auth_header:
@@ -580,56 +586,87 @@ class WebCrawler:
             warn(f"Target seed URL returned HTTP {seed.status_code}."
                  " The page may exist but block automated clients.")
 
-        # BFS crawl with deduplicated queue and smooth single-line LiveProgress
+        # Concurrent BFS crawl with deduplicated frontier and single-line LiveProgress
         queue = deque([(self.base_url, 0)])
         queued = {self._normalize_url(self.base_url)}
 
         with LiveProgress(total=self.max_pages, label="starting crawl") as prog:
-            while queue and len(self.visited) < self.max_pages:
-                url, depth = queue.popleft()
-                norm = self._normalize_url(url)
-                if norm in self.visited:
-                    continue
+            with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                while queue and len(self.visited) < self.max_pages:
+                    remaining_budget = self.max_pages - len(self.visited)
+                    batch = []
+                    while queue and len(batch) < min(self.workers, remaining_budget):
+                        url, depth = queue.popleft()
+                        if self._normalize_url(url) not in self.visited:
+                            batch.append((url, depth))
+                    if not batch:
+                        break
 
-                path_hint = urlparse(url).path or '/'
-                prog.update(
-                    current=min(len(self.visited) + 1, self.max_pages),
-                    total=self.max_pages,
-                    label=f"d{depth} {path_hint}",
-                )
-
-                new_urls = self._crawl_page(url, depth)
-                for new_url, new_depth in new_urls:
-                    norm_new = self._normalize_url(new_url)
-                    if norm_new not in self.visited and norm_new not in queued:
-                        queued.add(norm_new)
-                        queue.append((new_url, new_depth))
+                    futures = {
+                        pool.submit(self._crawl_page, url, depth, True): (url, depth)
+                        for url, depth in batch
+                    }
+                    for fut in as_completed(futures):
+                        url, depth = futures[fut]
+                        path_hint = urlparse(url).path or '/'
+                        prog.update(
+                            current=min(len(self.visited), self.max_pages),
+                            total=self.max_pages,
+                            label=f"d{depth} {path_hint}",
+                        )
+                        try:
+                            new_urls = fut.result()
+                        except Exception:
+                            new_urls = []
+                        for new_url, new_depth in new_urls:
+                            norm_new = self._normalize_url(new_url)
+                            if norm_new not in self.visited and norm_new not in queued:
+                                queued.add(norm_new)
+                                queue.append((new_url, new_depth))
 
             prog.update(current=len(self.visited), total=max(len(self.visited), 1))
             prog.finish(f"Crawled {BR}{W}{len(self.pages)}{RS} page(s) in {C}{prog.elapsed:.1f}s{RS}")
 
-        # Probe JS-discovered endpoints only if any exist
+        # Probe JS-discovered endpoints concurrently if any exist
         js_to_probe = [
             ep for ep in list(self.js_endpoints)[:50]
             if self._normalize_url(ep) not in self.visited
         ]
         if js_to_probe:
             with LiveProgress(total=len(js_to_probe), label="JS endpoints") as prog:
-                for idx, ep_url in enumerate(js_to_probe, 1):
-                    prog.update(current=idx, label=f"JS {urlparse(ep_url).path or '/'}")
-                    self._crawl_page(ep_url, self.max_depth)
+                with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                    futures = {
+                        pool.submit(self._crawl_page, ep_url, self.max_depth, False): ep_url
+                        for ep_url in js_to_probe
+                    }
+                    for idx, fut in enumerate(as_completed(futures), 1):
+                        ep_url = futures[fut]
+                        prog.update(current=idx, label=f"JS {urlparse(ep_url).path or '/'}")
+                        try:
+                            fut.result()
+                        except Exception:
+                            pass
                 prog.finish(f"Probed {len(js_to_probe)} JS-discovered endpoint(s)")
 
-        # Probe unvisited robots.txt disallowed paths
+        # Probe unvisited robots.txt disallowed paths concurrently
         disallowed_to_probe = [
             f'{self.base_url}{path}' for path in self.disallowed
             if self._normalize_url(f'{self.base_url}{path}') not in self.visited
         ]
         if disallowed_to_probe:
             with LiveProgress(total=len(disallowed_to_probe), label="robots.txt paths") as prog:
-                for idx, full in enumerate(disallowed_to_probe, 1):
-                    prog.update(current=idx, label=f"robots {urlparse(full).path or '/'}")
-                    self._crawl_page(full, self.max_depth)
+                with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                    futures = {
+                        pool.submit(self._crawl_page, full, self.max_depth, False): full
+                        for full in disallowed_to_probe
+                    }
+                    for idx, fut in enumerate(as_completed(futures), 1):
+                        full = futures[fut]
+                        prog.update(current=idx, label=f"robots {urlparse(full).path or '/'}")
+                        try:
+                            fut.result()
+                        except Exception:
+                            pass
                 prog.finish(f"Checked {len(disallowed_to_probe)} robots.txt disallowed path(s)")
 
         print()
@@ -637,20 +674,50 @@ class WebCrawler:
 
         return self._build_result()
 
+    _HIGH_VALUE_PARAMS = frozenset({
+        'id', 'q', 'query', 'search', 'url', 'uri', 'next', 'redirect', 'return',
+        'file', 'path', 'page', 'template', 'view', 'include', 'dir',
+        'user', 'username', 'email', 'login', 'pass', 'password', 'passwd',
+        'token', 'csrf', 'key', 'api_key', 'auth', 'session',
+        'cmd', 'exec', 'command', 'order', 'sort', 'filter', 'callback',
+        'code', 'coupon', 'flag', 'product_id', 'account', 'uid', 'admin',
+    })
+
     def _deduplicated_forms(self) -> list:
-        """Group identical (method, action, params) forms and count occurrences."""
+        """
+        Group forms by (method, clean_path) — stripping noisy query strings like
+        ?add=10 or ?q=foo — and merge their discovered parameter sets with counts.
+        """
         grouped = {}
         order = []
         for f in self.forms:
             method = str(f.get('method', 'GET')).upper()
             action = f.get('action', '')
-            params = tuple(sorted(set(f.get('all_param_names', []))))
-            key = (method, action, params)
+            parsed = urlparse(action)
+            clean_path = parsed.path or '/'
+            clean_action = f"{parsed.scheme}://{parsed.netloc}{clean_path}" if parsed.netloc else clean_path
+            params = [p for p in f.get('all_param_names', []) if p]
+            key = (method, clean_path)
             if key not in grouped:
-                grouped[key] = {'form': f, 'method': method, 'action': action, 'params': list(params), 'count': 0}
+                grouped[key] = {
+                    'form': f,
+                    'method': method,
+                    'action': clean_action,
+                    'path': clean_path,
+                    'params': set(params),
+                    'count': 0,
+                }
                 order.append(key)
+            else:
+                grouped[key]['params'].update(params)
             grouped[key]['count'] += 1
-        return [grouped[k] for k in order]
+
+        result = []
+        for k in order:
+            item = grouped[k]
+            item['params'] = sorted(item['params'])
+            result.append(item)
+        return result
 
     def _print_summary(self):
         unique_forms = self._deduplicated_forms()
@@ -662,85 +729,90 @@ class WebCrawler:
             else f"{BR}{W}{len(unique_forms)}{RS}"
         )
         summary_items = [
-            ("Pages",        f"{BR}{G}{len(self.pages)}{RS}"),
-            ("Forms",        forms_val),
-            ("Parameters",   f"{BR}{C}{len(self.parameters)}{RS}"),
-            ("JS Endpoints", f"{BR}{W}{len(self.js_endpoints)}{RS}"),
+            ("Pages",      f"{BR}{G}{len(self.pages)}{RS}"),
+            ("Forms",      forms_val),
+            ("Parameters", f"{BR}{C}{len(self.parameters)}{RS}"),
+            ("JS APIs",    f"{BR}{W}{len(self.js_endpoints)}{RS}"),
         ]
         if self.disallowed:
-            summary_items.append(("Disallowed", f"{BR}{Y}{len(self.disallowed)}{RS}"))
+            summary_items.append(("Disallow", f"{BR}{Y}{len(self.disallowed)}{RS}"))
         if filtered_emails:
             summary_items.append(("Emails", f"{BR}{G}{len(filtered_emails)}{RS}"))
 
         kv_card("ATTACK SURFACE SUMMARY", summary_items, accent=G, compact_pairs=True)
 
+        # ── 1. Clean Form Endpoints Table ──────────────────────────────────────
         if unique_forms:
-            sub_header("Discovered Forms", f"{len(unique_forms)} unique")
-            w = term_width()
-            path_budget = max(16, min(32, w - 22))
-            for entry in unique_forms[:15]:
+            sub_header("Form Endpoints", f"{len(unique_forms)} unique")
+            rows = []
+            for entry in unique_forms[:14]:
                 method = entry['method']
-                m_col = Y if method == 'POST' else C
-                parsed = urlparse(entry['action'])
-                display_path = parsed.path or entry['action']
-                if parsed.query:
-                    display_path = f"{display_path}?{parsed.query}"
-                display_path = truncate_plain(display_path, path_budget)
-                cnt_badge = f" {DM}×{entry['count']}{RS}" if entry['count'] > 1 else ""
-                params_str = ', '.join(entry['params'][:6])
-                if len(entry['params']) > 6:
-                    params_str += f" +{len(entry['params']) - 6}"
-                print(f"  {BR}{m_col}{method:<4}{RS} {W}{display_path}{RS}{cnt_badge}")
-                if params_str:
-                    print(f"       {DM}params: {truncate_plain(params_str, max(18, w - 16))}{RS}")
-            if len(unique_forms) > 15:
-                print(f"  {DM}… +{len(unique_forms) - 15} more unique form(s){RS}")
+                m_badge = f"{BR}{Y}{method}{RS}" if method == 'POST' else f"{BR}{C}{method}{RS}"
+                p_list = entry['params']
+                if p_list:
+                    p_str = ', '.join(p_list[:3])
+                    if len(p_list) > 3:
+                        p_str += f" +{len(p_list) - 3}"
+                else:
+                    p_str = f"{DM}—{RS}"
+                if entry['count'] > 1:
+                    p_str = f"{p_str} {DM}×{entry['count']}{RS}"
+                rows.append([m_badge, f"{W}{entry['path']}{RS}", p_str])
+            print_table(["Type", "Endpoint", "Params"], rows)
+            if len(unique_forms) > 14:
+                print(f"  {DM}… +{len(unique_forms) - 14} more unique form endpoint(s){RS}")
 
+        # ── 2. Scannable 2-Column Parameters Card ──────────────────────────────
         if self.parameters:
-            sub_header("Parameters", f"{len(self.parameters)} unique")
+            print()
             ranked = sorted(
                 ((name, len(pages)) for name, pages in self.parameters.items()),
                 key=lambda item: (-item[1], item[0]),
             )
-            pill_grid(ranked, max_items=24)
+            max_show = 20
+            param_items = []
+            for name, cnt in ranked[:max_show]:
+                is_hot = name.lower() in self._HIGH_VALUE_PARAMS
+                lbl = f"{BR}{Y}! {W}{name}{RS}" if is_hot else f"  {W}{name}{RS}"
+                val = f"{BR}{C}{cnt}{RS}" if cnt >= 10 else f"{DM}{cnt}{RS}"
+                param_items.append((lbl, val))
+            tag = f"{len(self.parameters)} total"
+            if len(ranked) > max_show:
+                tag = f"top {max_show}/{len(self.parameters)}"
+            kv_card("PARAMETERS", param_items, right_tag=tag, accent=M, compact_pairs=True)
+            print(f"  {DM}{Y}!{RS} {DM}= high-interest injection/auth target{RS}")
 
-        if self.js_endpoints:
-            sub_header("JS-Discovered Endpoints", str(len(self.js_endpoints)))
-            w = term_width()
-            for ep in sorted(self.js_endpoints)[:12]:
-                ep_path = urlparse(ep).path or ep
-                print(f"  {C}▸{RS} {W}{truncate_plain(ep_path, max(20, w - 6))}{RS}")
-            if len(self.js_endpoints) > 12:
-                print(f"  {DM}… +{len(self.js_endpoints) - 12} more endpoint(s){RS}")
-
-        if self.js_secrets:
-            sub_header("Potential Secrets in JS", str(len(self.js_secrets)))
-            for s in self.js_secrets[:8]:
-                val = str(s.get('value', ''))
-                print(f"  {BR}{R}◆{RS} {W}{truncate_plain(val, 36)}{RS}")
-
-        if self.disallowed:
-            sub_header("robots.txt Disallowed", str(len(self.disallowed)))
-            pill_grid(sorted(self.disallowed), max_items=15)
-
+        # ── 3. Consolidated Recon Intel Card ───────────────────────────────────
+        intel_items = []
         if self.technologies:
-            sub_header("Technologies", str(len(self.technologies)))
-            pill_grid(sorted(self.technologies), max_items=12)
-
+            intel_items.append(("Tech", [f"{C}{t}{RS}" for t in sorted(self.technologies)[:6]]))
         if filtered_emails:
-            sub_header("Emails Found", str(len(filtered_emails)))
-            for email in sorted(filtered_emails)[:10]:
-                print(f"  {G}▸{RS} {W}{email}{RS}")
-
+            intel_items.append(("Emails", [f"{G}{e}{RS}" for e in sorted(filtered_emails)[:6]]))
+        if self.disallowed:
+            dis_list = sorted(self.disallowed)
+            shown = [f"{Y}{p}{RS}" for p in dis_list[:8]]
+            if len(dis_list) > 8:
+                shown.append(f"{DM}+{len(dis_list) - 8} more{RS}")
+            intel_items.append(("Disallow", shown))
+        if self.js_endpoints:
+            eps = sorted(self.js_endpoints)
+            shown = [f"{C}{urlparse(ep).path or ep}{RS}" for ep in eps[:8]]
+            if len(eps) > 8:
+                shown.append(f"{DM}+{len(eps) - 8} more{RS}")
+            intel_items.append(("JS APIs", shown))
+        if self.js_secrets:
+            shown = [f"{BR}{R}{truncate_plain(str(s.get('value', '')), 28)}{RS}" for s in self.js_secrets[:5]]
+            intel_items.append(("Secrets", shown))
         if self.comments:
             interesting = [c for c in self.comments if any(w_tok in c.lower() for w_tok in
                           ('todo', 'fixme', 'hack', 'bug', 'password', 'secret',
                            'admin', 'debug', 'test', 'key', 'token', 'api'))]
             if interesting:
-                sub_header("Interesting HTML Comments", str(len(interesting)))
-                w = term_width()
-                for c in interesting[:5]:
-                    print(f"  {Y}!{RS} {DM}{truncate_plain(c.strip(), max(22, w - 6))}{RS}")
+                intel_items.append(("Comments", [f"{DM}{truncate_plain(c.strip(), 32)}{RS}" for c in interesting[:3]]))
+
+        if intel_items:
+            print()
+            kv_card("RECON INTEL", intel_items, accent=C)
 
     def _build_result(self) -> dict:
         return {
@@ -762,7 +834,7 @@ class WebCrawler:
 # ── Public interface ──────────────────────────────────────────────────────────
 def crawl_target(target: str, use_ssl: bool = False, max_depth: int = 3,
                  max_pages: int = 100, cookies: dict = None,
-                 auth_header: str = None) -> dict:
+                 auth_header: str = None, workers: int = 8) -> dict:
     """
     Crawl a target website and return all discovered attack surface data.
     This should be run BEFORE any active vulnerability testing.
@@ -779,5 +851,6 @@ def crawl_target(target: str, use_ssl: bool = False, max_depth: int = 3,
         max_pages=max_pages,
         cookies=cookies,
         auth_header=auth_header,
+        workers=workers,
     )
     return crawler.crawl()

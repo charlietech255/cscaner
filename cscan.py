@@ -21,7 +21,7 @@ try:
 except ImportError:
     pass
 
-VERSION = "0.9.0"
+VERSION = "2.2.0"
 SUPPORTED_MODULES = {
     "dns": "DNS and host intelligence",
     "web": "Web vulnerability checks and header review",
@@ -144,7 +144,7 @@ from modules.path_api_enum import set_insecure_ssl as apienum_set_insecure_ssl
 from modules.mobile_api_enum import enumerate_mobile_api_endpoints
 from modules.nuclei import run_nuclei_scan, nuclei_available, install_nuclei_instructions
 from modules.utils import normalize_target
-from modules.osnit_origin_ip import find_origin_ip
+from modules.osint_origin_ip import find_origin_ip
 # ── v3.2 — Deep Subdomain Finder ──────────────────────────────────────────────
 from modules.subdomain_finder import deep_subdomain_finder
 from modules.subdomain_finder import set_stealth_session as subfinder_set_stealth
@@ -164,6 +164,7 @@ SESSION = {
     'credential_testing': False,
     'active_testing_authorized': False,
     'active_max_requests': 300,
+    'crawler_workers': 8,
     'interactive':       False,   # True only in menu-driven interactive mode
     'auth': {
         'cookies':     {},     # dict of cookie name→value for authenticated scanning
@@ -690,7 +691,8 @@ async def handle_crawl():
 
     res = await _run_sync(crawl_target, t, SESSION['use_ssl'],
                           max_depth=depth, max_pages=pages,
-                          cookies=cookies, auth_header=auth_header)
+                          cookies=cookies, auth_header=auth_header,
+                          workers=SESSION.get('crawler_workers', 8))
     SESSION['results']['crawl'] = res
     pause()
 
@@ -1318,40 +1320,43 @@ def _print_auto_summary(target, results, elapsed, wafs_found=None, cf_bypassed=F
 #  EXPORT RESULTS
 # ─────────────────────────────────────────────────────────────────────────────
 
+_SENSITIVE_EXPORT_KEYS = {
+    'password', 'passwd', 'secret', 'token', 'cookie', 'cookies',
+    'authorization', 'credential', 'credentials', 'private_key',
+    'api_key', 'access_key',
+}
+
+
+def _clean_for_export(obj, key_name=''):
+    """Recursively sanitize scan output into JSON-safe primitives with secret redaction."""
+    normalized_key = key_name.lower().replace('-', '_')
+    if (normalized_key in _SENSITIVE_EXPORT_KEYS or
+        normalized_key.endswith(('_secret', '_token', '_key'))):
+        return '[REDACTED]'
+    import dataclasses
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return {f.name: _clean_for_export(getattr(obj, f.name), f.name) for f in dataclasses.fields(obj)}
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    if isinstance(obj, dict):
+        return {str(k): _clean_for_export(v, str(k)) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_clean_for_export(i, key_name) for i in obj]
+    if isinstance(obj, set):
+        return [_clean_for_export(i, key_name) for i in sorted(obj, key=str)]
+    try:
+        json.dumps(obj)
+        return obj
+    except (TypeError, ValueError):
+        return str(obj)
+
+
 async def handle_export():
     section(T("export_title"))
     if not SESSION['results']:
         warn(T("no_results_yet"))
         pause()
         return
-
-    sensitive_keys = {
-        'password', 'passwd', 'secret', 'token', 'cookie', 'cookies',
-        'authorization', 'credential', 'credentials', 'private_key',
-        'api_key', 'access_key',
-    }
-
-    def _clean(obj, key_name=''):
-        """Recursively make any value JSON-safe.
-        datetime/date → ISO 8601 str, dataclass → dict, tuple → list, anything else → str() fallback."""
-        normalized_key = key_name.lower().replace('-', '_')
-        if (normalized_key in sensitive_keys or
-            normalized_key.endswith(('_secret', '_token', '_key'))):
-            return '[REDACTED]'
-        import dataclasses
-        if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-            return {f.name: _clean(getattr(obj, f.name), f.name) for f in dataclasses.fields(obj)}
-        if isinstance(obj, datetime):
-            return obj.isoformat()
-        if isinstance(obj, dict):
-            return {str(k): _clean(v, str(k)) for k, v in obj.items()}
-        if isinstance(obj, (list, tuple)):
-            return [_clean(i, key_name) for i in obj]
-        try:
-            json.dumps(obj)
-            return obj
-        except (TypeError, ValueError):
-            return str(obj)
 
     reports_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reports')
     os.makedirs(reports_dir, exist_ok=True)
@@ -1365,7 +1370,7 @@ async def handle_export():
         'ip':        SESSION['ip'],
         'timestamp': datetime.now().isoformat(),
         'report_redacted': True,
-        'results':   {k: _clean(v, k) for k, v in SESSION['results'].items()},
+        'results':   {k: _clean_for_export(v, k) for k, v in SESSION['results'].items()},
     }
 
     from modules.report_builder import extract_report_metrics, render_html_report, render_txt_report
@@ -1843,6 +1848,30 @@ async def interactive_mode():
         else:
             time.sleep(1)
 
+def load_targets(target: str = None, targets_file: str = None, stdin_stream=None) -> list[str]:
+    """Load, normalize, and deduplicate targets from -t, -l file, and/or stdin."""
+    raw_items = []
+    if target:
+        raw_items.append(target)
+    if targets_file:
+        with open(targets_file, 'r', encoding='utf-8') as handle:
+            raw_items.extend(handle.read().splitlines())
+    if stdin_stream is not None:
+        raw_items.extend(stdin_stream.read().splitlines())
+
+    normalized = []
+    seen = set()
+    for item in raw_items:
+        line = str(item).strip()
+        if not line or line.startswith('#'):
+            continue
+        norm = normalize_target(line)
+        if norm not in seen:
+            seen.add(norm)
+            normalized.append(norm)
+    return normalized
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description=(
@@ -1853,6 +1882,8 @@ def build_parser():
     )
     parser.add_argument("-v", "--version", action="version", version=f"CSCAN {VERSION}")
     parser.add_argument("-t", "--target", help="Target URL or IP to scan")
+    parser.add_argument("-l", "--targets-file", help="Path to newline-delimited targets file (# comments allowed)")
+    parser.add_argument("--stdin", action="store_true", help="Read newline-delimited targets from stdin")
     parser.add_argument(
         "-m", "--module",
         choices=sorted(SUPPORTED_MODULES),
@@ -1868,11 +1899,59 @@ def build_parser():
         "--active-max-requests", type=int, default=300,
         help="Maximum HTTP requests per active scan (default: 300)",
     )
+    parser.add_argument(
+        "--concurrency", type=int, default=8,
+        help="Concurrent worker threads for crawling (default: 8)",
+    )
+    parser.add_argument("--jsonl", action="store_true", help="Emit one JSON object per target to stdout (logs go to stderr)")
+    parser.add_argument("-o", "--output", help="Write report output to file (.json, .jsonl, .html, or .txt)")
+    parser.add_argument("-y", "--yes", action="store_true", help="Confirm authorization non-interactively for active/auto workflows")
+    parser.add_argument("-i", "--interactive", action="store_true", help="Launch interactive terminal menu")
     parser.add_argument("--list-modules", action="store_true", help="List supported non-interactive modules")
     return parser
 
 
+def _write_cli_output(output_path: str, records: list[dict], module_name: str):
+    """Write combined CLI scan results to .json, .jsonl, .html, or .txt."""
+    from modules.report_builder import render_html_report, render_txt_report
+
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    ext = os.path.splitext(output_path)[1].lower()
+
+    if ext == '.jsonl':
+        with open(output_path, 'w', encoding='utf-8') as f:
+            for rec in records:
+                f.write(json.dumps(rec) + '\n')
+        return
+
+    if len(records) == 1:
+        primary_target = records[0].get('target', 'N/A')
+        primary_ip = records[0].get('ip')
+        combined_results = records[0].get('results', {})
+    else:
+        primary_target = f"{len(records)} targets ({module_name})"
+        primary_ip = None
+        combined_results = {rec.get('target', f'target_{idx}'): rec.get('results', {}) for idx, rec in enumerate(records, 1)}
+
+    if ext == '.html':
+        content = render_html_report(target=primary_target, results=combined_results, ip=primary_ip)
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write(content)
+    elif ext == '.txt':
+        content = render_txt_report(target=primary_target, results=combined_results, ip=primary_ip)
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write(content)
+    else:
+        payload = records[0] if len(records) == 1 else {'module': module_name, 'targets': records}
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, indent=2)
+
+
 async def main():
+    from contextlib import redirect_stdout
+
     parser = build_parser()
     args = parser.parse_args()
 
@@ -1884,29 +1963,53 @@ async def main():
 
     if args.active_max_requests < 1:
         parser.error("--active-max-requests must be greater than zero")
+    if args.concurrency < 1:
+        parser.error("--concurrency must be greater than zero")
 
-    if not args.target:
+    read_stdin = args.stdin or (
+        not args.interactive
+        and not args.target
+        and not args.targets_file
+        and not sys.stdin.isatty()
+    )
+    if args.interactive or (not args.target and not args.targets_file and not read_stdin):
         await interactive_mode()
         return
 
     try:
-        SESSION['target'] = normalize_target(args.target)
+        targets = load_targets(
+            target=args.target,
+            targets_file=args.targets_file,
+            stdin_stream=sys.stdin if read_stdin else None,
+        )
+    except OSError as exc:
+        parser.error(f"Could not read targets file: {exc}")
     except ValueError as exc:
         parser.error(str(exc))
 
-    active_testing_requested = args.module in (None, "auto", "active")
-    if active_testing_requested:
-        warn("Active verification may submit data and change application state.")
-        info(f"Active-test scope: {SESSION['target']}")
-        SESSION['active_testing_authorized'] = prompt_yes(T("disclaimer_confirm"))
+    if not targets:
+        parser.error("No valid targets provided")
 
-    SESSION['use_ssl'] = SESSION['target'].startswith('https://')
+    module_name = args.module or "auto"
+    active_testing_requested = module_name in ("auto", "active")
+    if active_testing_requested:
+        if args.yes:
+            SESSION['active_testing_authorized'] = True
+        elif not sys.stdin.isatty() or read_stdin:
+            # Non-interactive pipe without --yes keeps active testing disabled safely
+            SESSION['active_testing_authorized'] = False
+        else:
+            warn("Active verification may submit data and change application state.")
+            info(f"Active-test scope: {', '.join(targets[:3])}{' ...' if len(targets) > 3 else ''}")
+            SESSION['active_testing_authorized'] = prompt_yes(T("disclaimer_confirm"))
+
     if args.stealth:
         SESSION['stealth']['enabled'] = True
     if args.insecure:
         SESSION['stealth']['insecure_ssl'] = True
     SESSION['credential_testing'] = args.credential_testing
     SESSION['active_max_requests'] = args.active_max_requests
+    SESSION['crawler_workers'] = args.concurrency
 
     _apply_stealth()
 
@@ -1920,12 +2023,52 @@ async def main():
         "nuclei": handle_nuclei_scan,
         "osint-origin": handle_origin_ip,
     }
-    handler = module_handlers.get(args.module or "auto", handle_auto_scan)
-    await handler()
+    handler = module_handlers.get(module_name, handle_auto_scan)
 
-if __name__ == '__main__':
+    records = []
+    real_stdout = sys.stdout
+    for tgt in targets:
+        SESSION['target'] = tgt
+        SESSION['ip'] = None
+        SESSION['use_ssl'] = tgt.startswith('https://')
+        SESSION['results'] = {}
+        SESSION['start_time'] = time.time()
+
+        if args.jsonl:
+            with redirect_stdout(sys.stderr):
+                await handler()
+        else:
+            await handler()
+
+        record = {
+            'target': tgt,
+            'ip': SESSION['ip'],
+            'module': module_name,
+            'timestamp': datetime.now().isoformat(),
+            'results': {k: _clean_for_export(v, k) for k, v in SESSION['results'].items()},
+        }
+        records.append(record)
+        if args.jsonl:
+            real_stdout.write(json.dumps(record) + '\n')
+            real_stdout.flush()
+
+    if args.output:
+        _write_cli_output(args.output, records, module_name)
+        msg = f"Saved report to {args.output}"
+        if args.jsonl:
+            print(f"  [OK] {msg}", file=sys.stderr)
+        else:
+            ok(msg)
+
+
+def cli_entry():
+    """Synchronous console_scripts entry point."""
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
         sys.exit(0)
+
+
+if __name__ == '__main__':
+    cli_entry()
 

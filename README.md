@@ -35,7 +35,7 @@ To work perfectly and unlock its full potential, CSCAN integrates with several e
   - *How to get it*: Go to [Google AI Studio](https://aistudio.google.com/app/apikey), sign in with a Google account, and click "Create API key". A free tier is available.
 - **Shodan API**: Used by the OSINT module (`modules/osint.py`) to discover open ports, exposed services, and historical IP data passively without touching the target.
   - *How to get it*: Create an account at [Shodan.io](https://account.shodan.io/). Your API key is available on your Account Overview dashboard.
-- **SecurityTrails API**: Used by the Origin IP Discovery module (`modules/osnit_origin_ip.py`) to query historical DNS `A` records (useful for finding the true IP before a site was moved behind Cloudflare or a WAF).
+- **SecurityTrails API**: Used by the Origin IP Discovery module (`modules/osint_origin_ip.py`) to query historical DNS `A` records (useful for finding the true IP before a site was moved behind Cloudflare or a WAF).
   - *How to get it*: Sign up for a free account at [SecurityTrails](https://securitytrails.com/app/signup). You can find your API key in the API section of your account settings.
 
 ## Installation
@@ -325,26 +325,43 @@ Set a target in the menu, choose a module, and export results when the scan is c
 
 - `[00]` **Exit**: Closes the application.
 
-### Direct mode
+### Direct & Pipeline Automation
+
+Install as a CLI command (or invoke `python3 cscan.py` directly):
 
 ```bash
-python3 cscan.py --list-modules
-python3 cscan.py --target https://example.com --module dns
-python3 cscan.py --target https://example.com --module web
-python3 cscan.py --target https://example.com --module crawl
-python3 cscan.py --target https://example.com --module ssl
-python3 cscan.py --target https://example.com --module ports
-python3 cscan.py --target https://example.com --module auto
+pip install -e .
+cscan --list-modules
+```
+
+Single-target and multi-target Unix pipeline examples:
+
+```bash
+# Single target crawl or end-to-end scan
+cscan -t https://example.com -m crawl --concurrency 12
+cscan -t https://example.com -m auto -y -o reports/example.html
+
+# Multi-target file or stdin piping with pure JSONL on stdout
+cscan -l scope.txt -m crawl --concurrency 12 --jsonl > crawl.jsonl
+cat scope.txt | cscan --stdin -m active -y --jsonl -o reports/summary.html
 ```
 
 Useful options:
 
 ```text
---target URL              Hosted URL, hostname, or IP address
---module NAME             dns, web, crawl, ssl, ports, or auto
+-t, --target URL          Hosted URL, hostname, or IP address
+-l, --targets-file PATH   Newline-delimited targets file (# comments allowed)
+--stdin                   Read newline-delimited targets from stdin
+-m, --module NAME         dns, web, crawl, active, ssl, ports, nuclei, osint-origin, or auto
+--concurrency N           Concurrent crawler worker threads (default: 8)
+--jsonl                   Emit one JSON object per target to stdout (logs go to stderr)
+-o, --output PATH         Write combined report (.json, .jsonl, .html, or .txt)
+-y, --yes                 Confirm authorization non-interactively for active/auto runs
+-i, --interactive         Launch the interactive terminal menu
 --stealth                 Enable configured session/proxy/timing behavior
 --insecure                Allow invalid TLS certificates; use only when authorized
 --credential-testing      Explicitly enable SSH, HTTP Basic, MySQL, and PostgreSQL guessing
+--active-max-requests N   Maximum HTTP requests per active scan (default: 300)
 --list-modules            Print non-interactive modules
 ```
 
@@ -358,7 +375,7 @@ The following modules are available in `modules/`. Some are called by the intera
 
 | Module | Purpose |
 | --- | --- |
-| `recon.py` | DNS records, WHOIS, subdomains, certificate-transparency names, GeoIP, and reverse DNS. When a resolved IP is a Cloudflare/WAF edge IP, it also runs Origin IP Discovery via `osnit_origin_ip.py` and shows the real server IP. |
+| `recon.py` | DNS records, WHOIS, subdomains, certificate-transparency names, GeoIP, and reverse DNS. When a resolved IP is a Cloudflare/WAF edge IP, it also runs Origin IP Discovery via `osint_origin_ip.py` and shows the real server IP. |
 | `subdomain_finder.py` | Dedicated deep subdomain finder combining passive DNS (crt.sh, Rapiddns, HackerTarget, AlienVault OTX) with wordlist DNS bruteforce, wildcard detection, and Cloudflare edge-IP flagging. |
 | `email_finder.py` | Email Exposure Finder — mines e-mail addresses from a live site crawl, certificate-transparency logs (crt.sh), WHOIS registrant/contact records, and an optional DuckDuckGo indexed-search pass. De-duplicates results, flags role addresses (info@, admin@…) and external/partner domains, and reports MX records via DNS-over-HTTPS. |
 | `scanner.py` | Common/full TCP port scans, service banners, and basic TLS certificate inspection. If the target resolves behind Cloudflare it searches for and displays the real origin IP. |

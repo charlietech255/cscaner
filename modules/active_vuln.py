@@ -466,39 +466,74 @@ def _test_sqli(target_url: str, params: list, cookies: dict = None) -> list:
             findings.append(hit)
             return findings
 
-    # Boolean-based blind (compare response sizes against baseline + both conditions)
-    # A benign value establishes a baseline; SQLi is only suspected when BOTH
-    # 1=1 and 1=2 differ from baseline AND from each other in a consistent way.
+    # Boolean-based blind (noise-calibrated differential analysis)
+    # Two benign baselines quantify dynamic page variance (nonces, timestamps, ads).
+    # Reflected payload tokens are stripped before comparison, and a consistent
+    # true≈baseline vs. false≠baseline divergence is verified with a confirmation re-check.
+    def _strip_reflection(body: str, token: str) -> str:
+        if not body or not token:
+            return body
+        cleaned = body.replace(token, '')
+        cleaned = cleaned.replace(urllib.parse.quote(token), '')
+        cleaned = cleaned.replace(urllib.parse.quote_plus(token), '')
+        return cleaned
+
     for param in params[:5]:
         try:
-            r_base = _get(target_url, params={param: "1"}, cookies=cookies)
-            r_true = _get(target_url, params={param: "1 AND 1=1"}, cookies=cookies)
+            r_base1 = _get(target_url, params={param: "1"}, cookies=cookies)
+            r_base2 = _get(target_url, params={param: "1"}, cookies=cookies)
+            r_true  = _get(target_url, params={param: "1 AND 1=1"}, cookies=cookies)
             r_false = _get(target_url, params={param: "1 AND 1=2"}, cookies=cookies)
         except Exception:
             continue
-        if not (r_base and r_true and r_false):
+        if not (r_base1 and r_base2 and r_true and r_false):
             continue
-        for rr in (r_base, r_true, r_false):
-            if rr.status_code != 200 or not rr.text:
-                break
-        else:
+        if any(rr.status_code != 200 or not rr.text for rr in (r_base1, r_base2, r_true, r_false)):
+            continue
+
+        len_b1 = len(r_base1.text)
+        len_b2 = len(r_base2.text)
+        noise = abs(len_b1 - len_b2)
+        len_base = (len_b1 + len_b2) // 2
+
+        text_true = _strip_reflection(r_true.text, "1 AND 1=1")
+        text_false = _strip_reflection(r_false.text, "1 AND 1=2")
+        len_true = len(text_true)
+        len_false = len(text_false)
+
+        true_tol = max(60, noise * 2 + 30)
+        false_min = max(80, noise * 3 + 40)
+        d_true = len_true - len_base
+        d_false = len_false - len_base
+
+        if (
+            abs(d_true) <= true_tol
+            and abs(d_false) > false_min
+            and abs(len_false - len_true) > false_min
+        ):
+            confidence = 'suspected'
+            try:
+                r_true2 = _get(target_url, params={param: "1 AND 1=1"}, cookies=cookies)
+                r_false2 = _get(target_url, params={param: "1 AND 1=2"}, cookies=cookies)
+                if r_true2 and r_false2 and r_true2.status_code == 200 and r_false2.status_code == 200:
+                    lt2 = len(_strip_reflection(r_true2.text or '', "1 AND 1=1"))
+                    lf2 = len(_strip_reflection(r_false2.text or '', "1 AND 1=2"))
+                    if abs(lt2 - len_base) <= true_tol and abs(lf2 - lt2) > false_min:
+                        confidence = 'confirmed'
+            except Exception:
+                pass
+
             cat = str(target_url).split('?')[0]
-            len_base = len(r_base.text)
-            len_true = len(r_true.text)
-            len_false = len(r_false.text)
-            # Both injected variants must clearly diverge from the baseline.
-            d_true = len_true - len_base
-            d_false = len_false - len_base
-            if abs(d_true) > 50 and abs(d_false) > 50 and abs(d_true - d_false) > 30:
-                findings.append({
-                    'type': 'SQL Injection (Boolean Blind - Possible)',
-                    'severity': 'HIGH',
-                    'param': param,
-                    'payload': '1 AND 1=1 vs 1 AND 1=2',
-                    'url': cat,
-                    'evidence': (f'Response sizes — base={len_base}B, 1=1→{len_true}B '
-                                 f'(Δ{d_true:+d}), 1=2→{len_false}B (Δ{d_false:+d})'),
-                })
+            findings.append({
+                'type': 'SQL Injection (Boolean Blind)',
+                'severity': 'HIGH',
+                'confidence': confidence,
+                'param': param,
+                'payload': '1 AND 1=1 vs 1 AND 1=2',
+                'url': cat,
+                'evidence': (f'Differential sizes (noise={noise}B) — base={len_base}B, '
+                             f'1=1→{len_true}B (Δ{d_true:+d}), 1=2→{len_false}B (Δ{d_false:+d})'),
+            })
 
     # Time-based blind (check primary params only — expensive)
     for param in params[:3]:
@@ -808,21 +843,47 @@ SSRF_PARAMS = ['url', 'src', 'fetch', 'load', 'path', 'img', 'file', 'data',
 SSRF_EVIDENCE = re.compile(r'(ami-id|instance-id|account-id|computeMetadata|metadata\.google|127\.0\.0\.1|localhost|root:x:0)', re.I)
 
 
+SSRF_STRONG_INDICATORS = frozenset({
+    'ami-id', 'instance-id', 'account-id', 'computemetadata', 'root:x:0',
+})
+
+
 def _test_ssrf(base_url: str, params: list, cookies: dict = None) -> list:
     findings = []
     test_params = list(set(params + SSRF_PARAMS))
 
+    # Establish baseline indicators so natural mentions (e.g., "localhost" in docs) never trigger FPs
+    baseline = _get(base_url, timeout=6, cookies=cookies)
+    baseline_text = (baseline.text if baseline and getattr(baseline, 'text', None) else '') or ''
+    baseline_matches = {m.group(0).lower() for m in SSRF_EVIDENCE.finditer(baseline_text)}
+
     def _try(args):
         param, payload = args
         r = _get(base_url, params={param: payload}, timeout=6, cookies=cookies)
-        if r and r.text and SSRF_EVIDENCE.search(r.text):
+        if not (r and getattr(r, 'text', None)):
+            return None
+
+        # Strip verbatim payload reflection before scanning for SSRF indicators
+        body = r.text.replace(payload, '')
+        body = body.replace(urllib.parse.quote(payload, safe=''), '')
+        parsed_pl = urllib.parse.urlparse(payload)
+
+        for match in SSRF_EVIDENCE.finditer(body):
+            token = match.group(0)
+            token_low = token.lower()
+            if token_low in baseline_matches:
+                continue
+            if parsed_pl.hostname and token_low == parsed_pl.hostname.lower() and payload in r.text:
+                continue
+            confidence = 'confirmed' if token_low in SSRF_STRONG_INDICATORS else 'suspected'
             return {
                 'type': 'Server-Side Request Forgery (SSRF)',
-                'severity': 'CRITICAL',
+                'severity': 'CRITICAL' if confidence == 'confirmed' else 'HIGH',
+                'confidence': confidence,
                 'param': param,
                 'payload': payload,
                 'url': r.url,
-                'evidence': SSRF_EVIDENCE.search(r.text).group(0),
+                'evidence': f"New indicator '{token}' absent from baseline response",
             }
         return None
 
@@ -1038,19 +1099,27 @@ def _active_vuln_scan_impl(
                                   if url in (u_list if isinstance(u_list, list) else [u_list])]
                     test_targets.append({'url': url, 'params': url_params})
 
-        # Also add form-based targets (deduplicated by method, action, params)
+        # Also add form-based targets (deduplicated by method + clean path, merging params)
         raw_forms = crawl_data.get('forms', []) or []
-        seen_form_keys = set()
-        forms = []
+        merged_forms = {}
+        form_order = []
         for frm in raw_forms:
-            fkey = (
-                str(frm.get('method', 'GET')).upper(),
-                frm.get('action', ''),
-                tuple(sorted(set(frm.get('all_param_names', [])))),
-            )
-            if fkey not in seen_form_keys:
-                seen_form_keys.add(fkey)
-                forms.append(frm)
+            method = str(frm.get('method', 'GET')).upper()
+            action = frm.get('action', '')
+            parsed_act = urllib.parse.urlparse(action)
+            clean_path = parsed_act.path or '/'
+            fkey = (method, parsed_act.netloc, clean_path)
+            if fkey not in merged_forms:
+                copy_frm = dict(frm)
+                copy_frm['all_param_names'] = list(dict.fromkeys(frm.get('all_param_names', [])))
+                merged_forms[fkey] = copy_frm
+                form_order.append(fkey)
+            else:
+                existing = merged_forms[fkey]['all_param_names']
+                for p in frm.get('all_param_names', []):
+                    if p not in existing:
+                        existing.append(p)
+        forms = [merged_forms[k] for k in form_order]
         if forms:
             raw_note = f" (deduplicated from {len(raw_forms)})" if len(raw_forms) > len(forms) else ""
             ok(f"Using {len(forms)} unique form(s) from crawler{raw_note}")

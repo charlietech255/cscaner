@@ -72,7 +72,7 @@ def dns_lookup(target: str) -> dict:
     # the real origin IP.
     if result.get('ipv4'):
         try:
-            from modules.osnit_origin_ip import maybe_show_origin, _is_cloudflare_ip
+            from modules.osint_origin_ip import maybe_show_origin, _is_cloudflare_ip
             has_cf = any(_is_cloudflare_ip(ip) for ip in result['ipv4'])
             if has_cf:
                 print()
@@ -282,7 +282,7 @@ def subdomain_enum(target: str, wordlist: list = None, workers: int = 30) -> lis
     # Flag subdomains that resolve behind Cloudflare and, where possible,
     # reveal the origin IP for those subdomains.
     try:
-        from modules.osnit_origin_ip import maybe_show_origin, _is_cloudflare_ip
+        from modules.osint_origin_ip import maybe_show_origin, _is_cloudflare_ip
     except ImportError:
         maybe_show_origin, _is_cloudflare_ip = None, None
 
@@ -455,7 +455,7 @@ def geoip_lookup(target: str) -> dict:
     if not d.get('success'):
         warn(f"All GeoIP providers failed for {ip} — skipping location data.")
         try:
-            from modules.osnit_origin_ip import _is_cloudflare_ip
+            from modules.osint_origin_ip import _is_cloudflare_ip
             cloudflare_edge = _is_cloudflare_ip(ip)
         except ImportError:
             cloudflare_edge = False
@@ -489,7 +489,7 @@ def geoip_lookup(target: str) -> dict:
             # Failures here must never kill the Geolocation result — they are
             # an optional enhancement, so only warn on error.
             try:
-                from modules.osnit_origin_ip import maybe_show_origin
+                from modules.osint_origin_ip import maybe_show_origin
                 info(f"{BR}{Y}Cloudflare/WAF IP detected — searching for the real origin IP...{RS}")
                 origin_report = maybe_show_origin(hostname)
                 if origin_report:

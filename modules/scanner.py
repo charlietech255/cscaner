@@ -328,7 +328,7 @@ def _extract_hostname(target: str) -> str:
 def maybe_show_origin_ip(hostname: str):
     """
     If the given hostname resolves behind Cloudflare/WAF, run origin-IP
-    discovery (osnit_origin_ip) and display the real server IP alongside the
+    discovery (osint_origin_ip) and display the real server IP alongside the
     Cloudflare fronting IP. Stores the report so callers can propagate it.
     """
     global _last_origin_report
@@ -340,7 +340,7 @@ def maybe_show_origin_ip(hostname: str):
     except ValueError:
         pass
     try:
-        from modules.osnit_origin_ip import _is_cloudflare_ip, maybe_show_origin
+        from modules.osint_origin_ip import _is_cloudflare_ip, maybe_show_origin
         addrs = socket.getaddrinfo(hostname, None, socket.AF_INET)
         if any(_is_cloudflare_ip(i[4][0]) for i in addrs):
             print()

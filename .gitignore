@@ -1,37 +1,50 @@
-# Python bytecode
+# Python bytecode & packaging
 __pycache__/
 *.py[cod]
 *$py.class
 *.pyo
+*.egg-info/
+dist/
+build/
 
 # Virtual environments
 venv/
 .venv/
 env/
 
-# Environment variables
+# Environment variables & local secrets
 .env
 .env.local
 
-# IDE folders
+# IDE & agent editor configs
+.vscode
 .vscode/
+.idea
 .idea/
+.claude/
+.mcp.json
 *.swp
 *.swo
 *~
+
+# Personal shell dotfiles (never track in repo)
+.bash_profile
+.bashrc
+.gitconfig
+.profile
+.ripgreprc
+.zprofile
+.zshrc
 
 # OS junk
 .DS_Store
 Thumbs.db
 desktop.ini
 
-# CSCAN generated reports and output
+# CSCAN runtime artifacts, reports, and state
 reports/
 cscan_report_*.json
 cscan_ai_report_*.txt
-
-# Logs
+api_emulator_state.json
 *.log
-
-# Config (user-specific, created at runtime)
 .cscan_config.json
